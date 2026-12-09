@@ -1,0 +1,635 @@
+import 'package:flutter/material.dart';
+
+import '../models/project.dart';
+import '../services/app_state.dart';
+import '../services/device.dart';
+import '../services/format.dart';
+import '../services/hosts.dart';
+import '../services/installer.dart';
+import '../services/maturity.dart';
+import '../services/status_box.dart' show waitLabel;
+import '../theme/ui_tokens.dart';
+import '../widgets/check_report.dart';
+import '../widgets/install_sheet.dart';
+import '../widgets/list_frame.dart';
+import '../widgets/menu_button.dart';
+import '../widgets/project_actions.dart' show cardAction;
+import '../widgets/project_card.dart';
+import '../widgets/project_menu.dart';
+import '../widgets/segments.dart';
+import '../widgets/status.dart';
+
+const _stackBelow = 480.0;
+
+/// One project in the inbox, ready to draw as a row or a card.
+class _Entry {
+  const _Entry(
+    this.project, {
+    this.versions,
+    this.detail,
+    this.chip,
+    this.action,
+  });
+
+  final Project project;
+  final String? versions;
+  final String? detail;
+  final (String, Color)? chip;
+  final Widget? action;
+}
+
+/// Updates inbox: ready, still maturing, needs attention.
+class UpdatesScreen extends StatelessWidget {
+  const UpdatesScreen({
+    super.key,
+    required this.state,
+    required this.onOpen,
+    this.selectedId,
+    this.onlyId,
+    this.tappedTag,
+    this.onShowAll,
+    required this.onConnect,
+  });
+
+  final AppState state;
+  final ValueChanged<Project> onOpen;
+  final String? selectedId;
+
+  /// Opens the GitHub account settings, offered when its rate limit is hit.
+  final VoidCallback onConnect;
+
+  /// Shows just this project, after its notification was tapped.
+  final String? onlyId;
+
+  /// The release that note was about, named when a newer one replaced it.
+  final String? tappedTag;
+  final VoidCallback? onShowAll;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    return ListenableBuilder(
+      listenable: state,
+      builder: (context, _) {
+        final now = state.clock();
+        final window = state.settings.window;
+        final only = onlyId;
+        final onlyName = only == null ? null : state.byId(only)?.name ?? only;
+        final newer = only == null ? null : state.replacedBy(only, tappedTag);
+        final projects = state.projects.where(
+          (p) => only == null || p.id == only,
+        );
+        // A failed install needs attention, not another offer.
+        List<Project> withState(Set<ProjectState> s) => projects
+            .where(
+              (p) => s.contains(p.state) && state.installFailed(p.id) == null,
+            )
+            .toList();
+        final ready = withState({ProjectState.updateAvailable});
+        final maturing = withState({ProjectState.maturing});
+        // Failed checks that kept old data (offline, rate limited) belong
+        // here too, so nothing silently looks current.
+        final attention = projects
+            .where(
+              (p) =>
+                  p.state == ProjectState.error ||
+                  state.errorFor(p.id) != null ||
+                  state.installFailed(p.id) != null,
+            )
+            .toList();
+
+        String failure(Project p) =>
+            state.errorFor(p.id)?.plain ?? 'Check failed.';
+        _Entry installEntry(Project p, InstallFailure failed) => _Entry(
+          p,
+          detail: '${ownerLine(p)}\n${failed.reason}',
+          chip: ('Install failed', t.error),
+          action: OutlinedButton(
+            onPressed: () => showInstallSheet(context, state, p),
+            child: const Text('Show details'),
+          ),
+        );
+        _Entry checkEntry(Project p) => _Entry(
+          p,
+          // The reason, where there is more to say than the chip does.
+          detail: state.errorFor(p.id) == null
+              ? ownerLine(p)
+              : '${ownerLine(p)}\n${failure(p)}',
+          chip: (
+            'Check failed',
+            p.state == ProjectState.error ? t.error : t.warning,
+          ),
+          action: OutlinedButton(
+            onPressed: state.isChecking(p.id)
+                ? null
+                : () => state.checkOne(p.id),
+            child: const Text('Retry'),
+          ),
+        );
+        _Entry attentionEntry(Project p) {
+          final failed = state.installFailed(p.id);
+          return failed == null ? checkEntry(p) : installEntry(p, failed);
+        }
+
+        // A rate limit fails every project the same way; one card each.
+        final byMessage = <String, List<Project>>{};
+        for (final p in attention) {
+          // A failed install is about one project, so it is never grouped.
+          final key = state.installFailed(p.id) == null
+              ? failure(p)
+              : 'install:${p.id}';
+          (byMessage[key] ??= []).add(p);
+        }
+
+        String versions(Project p) {
+          final from = p.installedVersion ?? p.seenVersion;
+          final to = p.latestRelease?.tag ?? '';
+          final pre = p.latestRelease?.isPrerelease ?? false;
+          return '${from == null ? 'New: $to' : '$from to $to'}'
+              '${pre ? ' (pre-release)' : ''}';
+        }
+
+        String readyDetail(Project p) {
+          final waiting = state.waitingFor(p.id);
+          return '${ownerLine(p)}, published '
+              '${formatAgo(now.difference(p.latestRelease!.publishedAt))}'
+              '${waiting == null ? '' : ', ${waiting.note}'}';
+        }
+
+        Widget group(
+          String title,
+          List<_Entry> entries, {
+          String? note,
+          List<_Cluster> clusters = const [],
+        }) => entries.isEmpty && clusters.isEmpty
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.only(top: UiSpace.xl),
+                child: _Group(
+                  state: state,
+                  title: title,
+                  note: note,
+                  entries: entries,
+                  clusters: clusters,
+                  grid: state.settings.gridView,
+                  selectedId: selectedId,
+                  onOpen: onOpen,
+                ),
+              );
+
+        return ListView(
+          padding: const EdgeInsets.all(UiSpace.xl),
+          children: [
+            Wrap(
+              spacing: UiSpace.sm,
+              runSpacing: UiSpace.sm,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (state.projects.isNotEmpty) ViewSwitch(state: state),
+                Wrap(
+                  spacing: UiSpace.sm,
+                  runSpacing: UiSpace.sm,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    CheckedLine(state),
+                    OutlinedButton(
+                      onPressed: state.checkAllWhenIdle,
+                      child: Text(
+                        state.checking ? state.checkingLabel : 'Check now',
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            if (only != null)
+              Padding(
+                padding: const EdgeInsets.only(top: UiSpace.md),
+                child: Wrap(
+                  spacing: UiSpace.sm,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      newer == null
+                          ? 'Showing $onlyName'
+                          : 'Showing $onlyName. $tappedTag was replaced by '
+                                '$newer.',
+                      style: TextStyle(color: t.mutedForeground),
+                    ),
+                    TextButton(
+                      onPressed: onShowAll,
+                      child: const Text('Show all'),
+                    ),
+                  ],
+                ),
+              ),
+            if (ready.isEmpty && maturing.isEmpty && attention.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: UiSpace.xl),
+                child: Text(
+                  state.projects.isEmpty
+                      ? 'Add repositories in the Library to track their releases.'
+                      : 'You are up to date.',
+                  style: TextStyle(color: t.mutedForeground),
+                ),
+              ),
+            group('Ready', [
+              for (final p in ready)
+                _Entry(
+                  p,
+                  versions: versions(p),
+                  detail: readyDetail(p),
+                  // The next step first, as on a phone's card.
+                  action: Wrap(
+                    spacing: UiSpace.sm,
+                    runSpacing: UiSpace.sm,
+                    // A card lines its buttons up on the left; a row keeps
+                    // them at its end.
+                    alignment: state.settings.gridView
+                        ? WrapAlignment.start
+                        : WrapAlignment.end,
+                    children: [
+                      ?cardAction(context, state, p),
+                      OutlinedButton(
+                        onPressed: () => state.markSeen(p.id),
+                        child: const Text('Skip this release'),
+                      ),
+                    ],
+                  ),
+                ),
+            ]),
+            group(
+              'Waiting',
+              [
+                for (final p in maturing)
+                  _Entry(
+                    p,
+                    versions: p.latestRelease!.tag,
+                    chip: (
+                      waitLabel(
+                        maturesIn(p.latestRelease!, now: now, window: window),
+                        formatShortDuration,
+                      ),
+                      t.warning,
+                    ),
+                  ),
+              ],
+              note:
+                  'Published less than ${window.inHours} '
+                  '${window.inHours == 1 ? 'hour' : 'hours'} ago. They do not '
+                  'count as updates yet.',
+            ),
+            group(
+              'Needs attention',
+              [
+                for (final ps in byMessage.values)
+                  if (ps.length == 1) attentionEntry(ps.single),
+              ],
+              clusters: [
+                for (final MapEntry(key: message, value: ps)
+                    in byMessage.entries)
+                  if (ps.length > 1)
+                    _Cluster(
+                      key: ValueKey('cluster-$message'),
+                      state: state,
+                      message: message,
+                      error: state.errorFor(ps.first.id),
+                      github: ps.first.host == Host.github,
+                      now: now,
+                      onConnect: onConnect,
+                      tiles: [
+                        for (final p in ps)
+                          _Tile(
+                            key: ValueKey(p.id),
+                            state: state,
+                            entry: attentionEntry(p),
+                            grid: false,
+                            selected: p.id == selectedId,
+                            onOpen: () => onOpen(p),
+                          ),
+                      ],
+                    ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _Group extends StatelessWidget {
+  const _Group({
+    required this.state,
+    required this.title,
+    required this.entries,
+    required this.grid,
+    required this.selectedId,
+    required this.onOpen,
+    this.note,
+    this.clusters = const [],
+  });
+
+  final AppState state;
+  final String title;
+  final String? note;
+  final List<_Entry> entries;
+
+  /// Cards that stand for several projects, drawn above [entries].
+  final List<_Cluster> clusters;
+  final bool grid;
+  final String? selectedId;
+  final ValueChanged<Project> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    final note = this.note;
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    Widget tile(_Entry e) => _Tile(
+      key: ValueKey(e.project.id),
+      state: state,
+      entry: e,
+      grid: grid,
+      selected: e.project.id == selectedId,
+      onOpen: () => onOpen(e.project),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: UiSpace.sm,
+      children: [
+        GroupTitle(
+          title,
+          entries.length + clusters.fold(0, (n, c) => n + c.tiles.length),
+        ),
+        if (note != null)
+          Text(note, style: TextStyle(color: t.mutedForeground)),
+        ...clusters,
+        if (entries.isEmpty)
+          const SizedBox.shrink()
+        else if (grid)
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 300,
+              // A phone's taller buttons wrap onto two rows.
+              mainAxisExtent: (isAndroid ? 272 : 232) * scale,
+              crossAxisSpacing: UiSpace.md,
+              mainAxisSpacing: UiSpace.md,
+            ),
+            itemCount: entries.length,
+            itemBuilder: (context, i) => tile(entries[i]),
+          )
+        else
+          ListFrame(
+            child: Column(
+              // Rows without an action button would shrink to their text.
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [for (final e in entries) tile(e)],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// One card for projects that failed with the same [message]; its rows
+/// open on demand.
+class _Cluster extends StatelessWidget {
+  const _Cluster({
+    super.key,
+    required this.state,
+    required this.message,
+    required this.error,
+    required this.github,
+    required this.now,
+    required this.onConnect,
+    required this.tiles,
+  });
+
+  final AppState state;
+  final String message;
+  final HostError? error;
+  final bool github;
+  final DateTime now;
+  final VoidCallback onConnect;
+  final List<_Tile> tiles;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    final limited = error?.kind == HostErrorKind.rateLimited;
+    final connect =
+        limited && github && state.accounts.tokenFor(Host.github) == null;
+    final left = error?.resetAt?.difference(now);
+    final resets = limited && left != null && left > Duration.zero;
+    return ListFrame(
+      child: ExpansionTile(
+        shape: const Border(),
+        collapsedShape: const Border(),
+        title: Text(
+          '${tiles.length} projects: $message',
+          style: TextStyle(fontWeight: FontWeight.w600, color: t.foreground),
+        ),
+        subtitle: Wrap(
+          spacing: UiSpace.sm,
+          runSpacing: UiSpace.xs,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            OutlinedButton(
+              onPressed: state.checking
+                  ? null
+                  : () => state.checkSome([
+                      for (final tile in tiles) tile.entry.project.id,
+                    ]),
+              child: const Text('Retry all'),
+            ),
+            if (resets)
+              Text(
+                'Resets in ${formatShortDuration(left)}',
+                style: TextStyle(fontSize: 13, color: t.mutedForeground),
+              ),
+            if (connect)
+              OutlinedButton(
+                onPressed: onConnect,
+                child: const Text('Connect GitHub'),
+              ),
+          ],
+        ),
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: tiles,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Tile extends StatelessWidget {
+  const _Tile({
+    super.key,
+    required this.state,
+    required this.entry,
+    required this.grid,
+    required this.selected,
+    required this.onOpen,
+  });
+
+  final AppState state;
+  final _Entry entry;
+  final bool grid;
+  final bool selected;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    final e = entry;
+    final versions = e.versions;
+    final detail = e.detail;
+    final chip = e.chip;
+    final action = e.action;
+    final name = Text(
+      e.project.name,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: grid ? 16 : null,
+        fontWeight: FontWeight.w600,
+        color: t.foreground,
+      ),
+    );
+    final version = versions == null
+        ? null
+        : Text(
+            versions,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontFamily: UiFont.mono,
+              fontSize: 14,
+              color: t.foreground,
+            ),
+          );
+    final sub = detail == null
+        ? null
+        : Text(
+            detail,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13, color: t.mutedForeground),
+          );
+    final badge = chip == null
+        ? null
+        : StatusChip(chip.$1, chip.$2, maxLines: 2);
+    final fill = selected ? Color.alphaBlend(t.selection, t.card) : t.card;
+
+    // The card or row itself: tap opens it, right-click its menu.
+    Widget shell(ShapeBorder shape, EdgeInsets padding, Widget child) =>
+        Material(
+          color: fill,
+          shape: shape,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onOpen,
+            hoverColor: t.hover,
+            child: ProjectMenu(
+              state: state,
+              project: e.project,
+              child: Padding(padding: padding, child: child),
+            ),
+          ),
+        );
+
+    if (grid) {
+      return shell(
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(UiRadius.card),
+          side: BorderSide(color: selected ? t.success : t.border),
+        ),
+        const EdgeInsets.all(UiSpace.lg),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(child: name),
+                MoreButton(e.project.name),
+              ],
+            ),
+            ?version,
+            ?sub,
+            const Spacer(),
+            ?badge,
+            ?action,
+          ],
+        ),
+      );
+    }
+    return shell(
+      Border(bottom: BorderSide(color: t.border)),
+      const EdgeInsets.symmetric(horizontal: UiSpace.lg, vertical: UiSpace.sm),
+      LayoutBuilder(
+        builder: (context, box) {
+          // Too narrow to share a line: stack it, so names stay readable.
+          if (box.maxWidth < _stackBelow) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: UiSpace.xs,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: name),
+                    MoreButton(e.project.name),
+                  ],
+                ),
+                ?version,
+                ?sub,
+                ?badge,
+                if (action != null)
+                  Align(alignment: Alignment.centerRight, child: action),
+              ],
+            );
+          }
+          return ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Row(
+              spacing: UiSpace.md,
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        spacing: UiSpace.sm,
+                        children: [
+                          Flexible(child: name),
+                          if (version != null) Flexible(child: version),
+                        ],
+                      ),
+                      ?sub,
+                    ],
+                  ),
+                ),
+                if (badge != null)
+                  Flexible(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: badge,
+                    ),
+                  ),
+                if (action != null) Flexible(child: action),
+                MoreButton(e.project.name),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}

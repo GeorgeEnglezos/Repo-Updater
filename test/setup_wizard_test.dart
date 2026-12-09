@@ -1,0 +1,601 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:repo_updater/models/project.dart';
+import 'package:repo_updater/screens/setup_wizard.dart';
+import 'package:repo_updater/services/app_state.dart';
+import 'package:repo_updater/services/hosts.dart';
+import 'package:repo_updater/services/library_store.dart';
+import 'package:repo_updater/services/update_checker.dart';
+import 'package:repo_updater/theme/app_theme.dart';
+import 'package:repo_updater/theme/ui_tokens.dart';
+import 'package:repo_updater/widgets/setting_rows.dart';
+
+import 'fixtures.dart';
+
+void main() {
+  AppState make({String? cliToken, TokenCheck? answer}) => AppState(
+    readCliToken: () async => cliToken,
+    checkToken: (_, _) async => answer ?? (login: 'me', error: null),
+    checkerFor: (s) => UpdateChecker(
+      hosts: {Host.github: FakeHost({})},
+      clock: () => fixedNow,
+      window: s.window,
+    ),
+  );
+
+  Future<void> open(WidgetTester tester, AppState state) async {
+    await tester.binding.setSurfaceSize(const Size(900, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(UiTokens.light, Brightness.light),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => showSetupWizard(context, state),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> next(WidgetTester tester) async {
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
+    await tester.pumpAndSettle();
+  }
+
+  /// The footer's main button.
+  FilledButton main(WidgetTester tester) =>
+      tester.widget<FilledButton>(find.byType(FilledButton));
+
+  String mainLabel(WidgetTester tester) =>
+      ((main(tester).child! as Text).data)!;
+
+  group('notifications', () {
+    late int asked;
+    late bool grant;
+
+    AppState asking() => AppState(
+      checkerFor: (_) => throw UnimplementedError(),
+      askNotifications: () async => asked++,
+      notificationsAllowed: () async => asked > 0 && grant,
+    );
+
+    setUp(() => asked = 0);
+
+    Future<void> toLast(WidgetTester tester) async {
+      while (find.widgetWithText(FilledButton, 'Next').evaluate().isNotEmpty) {
+        await next(tester);
+      }
+    }
+
+    testWidgets('are asked for in their own last step, then say so', (
+      tester,
+    ) async {
+      grant = true;
+      await open(tester, asking());
+      await toLast(tester);
+      expect(find.textContaining('Notifications'), findsWidgets);
+      expect(asked, 0, reason: 'nothing asked before the step explains');
+
+      await tester.tap(find.text('Allow notifications'));
+      await tester.pumpAndSettle();
+      expect(asked, 1);
+      expect(find.text('Notifications are on.'), findsOneWidget);
+    });
+
+    testWidgets('a no points to Settings, and Finish still works', (
+      tester,
+    ) async {
+      grant = false;
+      await open(tester, asking());
+      await toLast(tester);
+      await tester.tap(find.text('Allow notifications'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('turn them on in Settings'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Finish'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SetupWizard), findsNothing);
+    });
+
+    testWidgets('setup run again after a yes just says they are on', (
+      tester,
+    ) async {
+      grant = true;
+      asked = 1;
+      await open(tester, asking());
+      await toLast(tester);
+      expect(find.text('Notifications are on.'), findsOneWidget);
+      expect(find.text('Allow notifications'), findsNothing);
+    });
+
+    testWidgets('a system that needs no asking gets no step', (tester) async {
+      await open(tester, make());
+      await toLast(tester);
+      expect(find.text('Allow notifications'), findsNothing);
+    });
+  });
+
+  testWidgets('a GitHub CLI sign-in is offered, and kept only on a yes', (
+    tester,
+  ) async {
+    final state = make(cliToken: 't');
+    await open(tester, state);
+    expect(state.accounts.of(Host.github), isNull);
+    expect(find.text('Sign in another way'), findsOneWidget);
+    await tester.tap(find.text('Use that sign-in'));
+    await tester.pumpAndSettle();
+    expect(state.accounts.of(Host.github)?.login, 'me');
+    expect(find.text('Signed in to GitHub as @me'), findsOneWidget);
+    expect(find.text('Use a different account'), findsOneWidget);
+  });
+
+  testWidgets('signed out, there are no stars to tick and it says why', (
+    tester,
+  ) async {
+    await open(tester, make());
+    expect(find.text('Sign in to GitHub'), findsOneWidget);
+    await next(tester);
+    expect(find.textContaining('All my stars'), findsNothing);
+    expect(
+      find.text('Sign in to import your stars and star lists.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a bad link shows why under the field', (tester) async {
+    await open(tester, make());
+    await next(tester);
+    await tester.enterText(find.byType(TextField), 'nonsense');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add 1 link'));
+    await tester.pumpAndSettle();
+    expect(find.text('Not a repository link: nonsense'), findsOneWidget);
+    expect(find.text('Nothing added yet.'), findsOneWidget);
+    // The bad link stays to be fixed, so the button still offers to add it.
+    expect(mainLabel(tester), 'Add 1 link');
+  });
+
+  testWidgets('links pasted one per line grow the field and Ctrl+Enter adds '
+      'them all', (tester) async {
+    final state = AppState(
+      readCliToken: () async => null,
+      checkerFor: (s) => UpdateChecker(
+        hosts: {
+          Host.github: FakeHost({
+            'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
+            'other': repoInfo([rel('v1', const Duration(days: 2))]),
+          }),
+        },
+        clock: () => fixedNow,
+        window: s.window,
+      ),
+    );
+    await open(tester, state);
+    await next(tester);
+    final field = find.byType(TextField);
+    final oneLine = tester.getSize(field).height;
+    await tester.enterText(field, 'me/fresh\nme/other');
+    await tester.pump();
+    expect(tester.getSize(field).height, greaterThan(oneLine));
+    expect(mainLabel(tester), 'Add 2 links');
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+    await tester.pumpAndSettle();
+    expect(find.text('Added (2)'), findsOneWidget);
+    // Added, so the step can be left now.
+    expect(mainLabel(tester), 'Next');
+  });
+
+  testWidgets('only projects added in this run are listed and removable', (
+    tester,
+  ) async {
+    final state = AppState(
+      readCliToken: () async => null,
+      checkToken: (_, _) async => (login: 'me', error: null),
+      checkerFor: (s) => UpdateChecker(
+        hosts: {
+          Host.github: FakeHost({
+            'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
+          }),
+        },
+        clock: () => fixedNow,
+        window: s.window,
+      ),
+      initial: LibraryData(projects: [fixtureProject('tunebox')]),
+    );
+    final old = '${state.projects.single.owner}/tunebox';
+    await open(tester, state);
+    await next(tester);
+    expect(find.text('Added (0)'), findsOneWidget);
+    expect(find.text('Nothing added yet.'), findsOneWidget);
+    expect(find.text(old), findsNothing);
+
+    await tester.enterText(find.byType(TextField), 'me/fresh');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add 1 link'));
+    await tester.pumpAndSettle();
+    // Leaving the step and coming back keeps what this run added.
+    await next(tester);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('Added (1)'), findsOneWidget);
+    expect(find.text('me/fresh'), findsOneWidget);
+    expect(find.text(old), findsNothing);
+
+    await tester.ensureVisible(find.byTooltip('Remove fresh'));
+    await tester.tap(find.byTooltip('Remove fresh'));
+    await tester.pumpAndSettle();
+    expect(find.text('Added (0)'), findsOneWidget);
+    expect(state.projects.single.name, 'tunebox');
+  });
+
+  testWidgets('steps go back and forth, and the last one finishes', (
+    tester,
+  ) async {
+    final state = make();
+    await open(tester, state);
+    await next(tester);
+    await next(tester);
+    expect(find.text('Step 3 of 4 · Downloads'), findsOneWidget);
+    await next(tester);
+    expect(find.text('Step 4 of 4 · Checking'), findsOneWidget);
+    expect(find.text('Skip setup'), findsNothing);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('Step 3 of 4 · Downloads'), findsOneWidget);
+    await next(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Finish'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SetupWizard), findsNothing);
+    expect(state.firstRun, isFalse);
+  });
+
+  testWidgets('while adding, the main button waits and Stop is offered', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    await open(
+      tester,
+      AppState(
+        readCliToken: () async => null,
+        checkerFor: (s) => UpdateChecker(
+          hosts: {Host.github: SlowHost(gate, {})},
+          clock: () => fixedNow,
+          window: s.window,
+        ),
+      ),
+    );
+    await next(tester);
+    await tester.enterText(find.byType(TextField), 'acme/slow');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add 1 link'));
+    await tester.pump();
+    expect(mainLabel(tester), 'Adding...');
+    expect(main(tester).onPressed, isNull);
+    expect(find.text('Stop'), findsOneWidget);
+    gate.complete();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('skipping closes the wizard', (tester) async {
+    await open(tester, make());
+    await tester.tap(find.text('Skip setup'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SetupWizard), findsNothing);
+  });
+
+  testWidgets('a refused GitHub CLI token says so', (tester) async {
+    await open(
+      tester,
+      make(
+        cliToken: 't',
+        answer: (
+          login: null,
+          error: const HostError(HostErrorKind.unauthorized, 'no'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Use that sign-in'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('could not be used'), findsOneWidget);
+    expect(find.text('Sign in to GitHub'), findsOneWidget);
+  });
+
+  testWidgets('stars and lists are ticked, and the main button counts them', (
+    tester,
+  ) async {
+    final lists = {
+      'data': {
+        'user': {
+          'starredRepositories': {'totalCount': 41},
+          'lists': {
+            'nodes': [
+              {
+                'id': 'L1',
+                'name': 'Emulators',
+                'slug': 'emulators',
+                'items': {'totalCount': 12},
+              },
+              {
+                'id': 'L2',
+                'name': 'Games',
+                'slug': 'games',
+                'items': {'totalCount': 8},
+              },
+            ],
+          },
+        },
+      },
+    };
+    final state = AppState(
+      readCliToken: () async => 't',
+      checkToken: (_, _) async => (login: 'me', error: null),
+      checkerFor: (s) => UpdateChecker(
+        hosts: {
+          Host.github: GitHubApi(
+            MockClient((_) async => http.Response(jsonEncode(lists), 200)),
+            token: 't',
+            readCliToken: () async => null,
+          ),
+        },
+        clock: () => fixedNow,
+        window: s.window,
+      ),
+    );
+    await open(tester, state);
+    await tester.tap(find.text('Use that sign-in'));
+    await tester.pumpAndSettle();
+    await next(tester);
+    expect(find.text('All my stars (41)'), findsOneWidget);
+    expect(find.text('Emulators (12)'), findsOneWidget);
+    expect(find.text('Games (8)'), findsOneWidget);
+    expect(mainLabel(tester), 'Next');
+
+    await tester.tap(find.text('Games (8)'));
+    await tester.pump();
+    expect(mainLabel(tester), 'Add 1 list');
+    await tester.tap(find.text('Emulators (12)'));
+    await tester.tap(find.text('All my stars (41)'));
+    await tester.enterText(find.byType(TextField), 'acme/solo');
+    await tester.pump();
+    expect(mainLabel(tester), 'Add all stars, 2 lists, 1 link');
+  });
+
+  /// GitHub with 2 stars (acme/s1 listed) and one list, Games, holding
+  /// acme/game. Repo answers wait for [gate] when given.
+  MockClient github({Completer<void>? gate}) => MockClient((req) async {
+    final path = req.url.path;
+    Object? body;
+    if (path == '/graphql') {
+      final vars = (jsonDecode(req.body) as Map)['variables'] as Map;
+      body = vars.containsKey('login')
+          ? {
+              'data': {
+                'user': {
+                  'starredRepositories': {'totalCount': 2},
+                  'lists': {
+                    'nodes': [
+                      {
+                        'id': 'L1',
+                        'name': 'Games',
+                        'slug': 'games',
+                        'items': {'totalCount': 1},
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : {
+              'data': {
+                'node': {
+                  'items': {
+                    'pageInfo': {'hasNextPage': false},
+                    'nodes': [
+                      {'url': 'https://github.com/acme/game'},
+                    ],
+                  },
+                },
+              },
+            };
+    } else if (path.endsWith('/starred')) {
+      body = req.url.queryParameters['page'] == '1'
+          ? [
+              {'html_url': 'https://github.com/acme/s1'},
+            ]
+          : [];
+    } else {
+      await gate?.future;
+      body = path.endsWith('/releases')
+          ? []
+          : {
+              'stargazers_count': 1,
+              'owner': {'login': 'acme'},
+            };
+    }
+    return http.Response(jsonEncode(body), 200);
+  });
+
+  /// Signed in through the GitHub CLI as me; the token "bob" is bob.
+  AppState signedIn(MockClient client) => AppState(
+    readCliToken: () async => 't',
+    checkToken: (_, token) async =>
+        (login: token == 'bob' ? 'bob' : 'me', error: null),
+    checkerFor: (s) => UpdateChecker(
+      hosts: {
+        Host.github: GitHubApi(
+          client,
+          token: 't',
+          readCliToken: () async => null,
+        ),
+      },
+      clock: () => fixedNow,
+      window: s.window,
+    ),
+  );
+
+  Future<void> toProjects(WidgetTester tester, AppState state) async {
+    await open(tester, state);
+    await tester.tap(find.text('Use that sign-in'));
+    await tester.pumpAndSettle();
+    await next(tester);
+  }
+
+  bool ticked(WidgetTester tester, String key) =>
+      tester.widget<CheckTile>(find.byKey(ValueKey(key))).value;
+
+  testWidgets('the main button adds a ticked list and a pasted link at once', (
+    tester,
+  ) async {
+    await toProjects(tester, signedIn(github()));
+    await tester.tap(find.text('Games (1)'));
+    await tester.enterText(find.byType(TextField), 'acme/solo');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add 1 list, 1 link'));
+    await tester.pumpAndSettle();
+
+    // Still on the step, to look over what came in.
+    expect(find.text('Step 2 of 4 · Add projects'), findsOneWidget);
+    expect(find.text('Added (2)'), findsOneWidget);
+    expect(find.text('acme/game'), findsOneWidget);
+    expect(find.text('acme/solo'), findsOneWidget);
+    expect(mainLabel(tester), 'Next');
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller!.text, isEmpty);
+  });
+
+  testWidgets('ticks survive Back and Next, but not another account', (
+    tester,
+  ) async {
+    final state = signedIn(github());
+    await toProjects(tester, state);
+    await tester.tap(find.text('Games (1)'));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Back'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
+    await tester.pumpAndSettle();
+    expect(ticked(tester, 'list-games'), isTrue);
+    expect(mainLabel(tester), 'Add 1 list');
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Back'));
+    await tester.pumpAndSettle();
+    await state.accounts.connect(Host.github, 'bob');
+    await tester.pumpAndSettle();
+    await next(tester);
+    // Bob has a Games list too, but it isn't the one that was ticked.
+    expect(ticked(tester, 'list-games'), isFalse);
+    expect(mainLabel(tester), 'Next');
+  });
+
+  testWidgets('Stop keeps what it held back ticked', (tester) async {
+    final gate = Completer<void>();
+    await toProjects(tester, signedIn(github(gate: gate)));
+    await tester.tap(find.text('All my stars (2)'));
+    await tester.tap(find.text('Games (1)'));
+    await tester.pump();
+    await tester.tap(
+      find.widgetWithText(FilledButton, 'Add all stars, 1 list'),
+    );
+    for (var i = 0; i < 5; i++) {
+      await tester.pump();
+    }
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Back'))
+          .onPressed,
+      isNull,
+      reason: 'no account change mid-add',
+    );
+    await tester.tap(find.text('Stop'));
+    await tester.pump();
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    // The stars went out before Stop; the list never started.
+    expect(ticked(tester, 'all-stars'), isFalse);
+    expect(ticked(tester, 'list-games'), isTrue);
+    expect(mainLabel(tester), 'Add 1 list');
+  });
+
+  testWidgets('a mixed paste keeps only the link that went wrong', (
+    tester,
+  ) async {
+    await open(
+      tester,
+      AppState(
+        readCliToken: () async => null,
+        checkerFor: (s) => UpdateChecker(
+          hosts: {
+            Host.github: FakeHost({
+              'solo': repoInfo([rel('v1', const Duration(days: 2))]),
+            }),
+          },
+          clock: () => fixedNow,
+          window: s.window,
+        ),
+      ),
+    );
+    await next(tester);
+    await tester.enterText(find.byType(TextField), 'nonsense\nme/solo');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add 2 links'));
+    await tester.pumpAndSettle();
+    expect(find.text('Added (1)'), findsOneWidget);
+    expect(find.text('Not a repository link: nonsense'), findsOneWidget);
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller!.text, 'nonsense');
+  });
+
+  testWidgets('the Downloads step sets grouping and shortcuts', (tester) async {
+    final state = make();
+    await open(tester, state);
+    await next(tester);
+    await next(tester);
+    await tester.tap(find.text('Group downloads by library folder'));
+    await tester.pumpAndSettle();
+    expect(state.settings.groupByFolder, isTrue);
+    final shortcut = state.settings.desktopShortcut;
+    await tester.tap(find.text('Desktop shortcut for portable apps'));
+    await tester.pumpAndSettle();
+    expect(state.settings.desktopShortcut, !shortcut);
+  });
+
+  testWidgets('the Checking step sets start checks and maturity', (
+    tester,
+  ) async {
+    final state = make();
+    await open(tester, state);
+    for (var i = 0; i < 3; i++) {
+      await next(tester);
+    }
+    final onStart = state.settings.checkOnStart;
+    await tester.tap(find.text('Check on app start'));
+    await tester.pumpAndSettle();
+    expect(state.settings.checkOnStart, !onStart);
+
+    await tester.enterText(find.byKey(const ValueKey('maturity-hours')), '48');
+    // Saved once typing pauses.
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(state.settings.maturityHours, 48);
+
+    final pre = state.settings.includePrereleases;
+    await tester.ensureVisible(find.text('Include pre-releases'));
+    await tester.tap(find.text('Include pre-releases'));
+    await tester.pumpAndSettle();
+    expect(state.settings.includePrereleases, !pre);
+  });
+}
