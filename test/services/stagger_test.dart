@@ -1,12 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/repo_ref.dart';
-import 'package:repo_updater/services/update_checker.dart';
 
 import '../fixtures.dart';
 
@@ -31,14 +29,10 @@ void main() {
   };
   late DateTime now;
 
-  AppState make(FakeHost host, [List<String>? only]) => AppState(
-    checkerFor: (s) => UpdateChecker(
-      hosts: {Host.github: host},
-      clock: () => fixedNow,
-      window: s.window,
-    ),
+  AppState make(FakeHost host, [List<String>? only]) => stateWith(
+    host: host,
     clock: () => now,
-    initial: LibraryData(
+    data: LibraryData(
       projects: [for (final n in only ?? names) fixtureProject(n)],
     ),
   );

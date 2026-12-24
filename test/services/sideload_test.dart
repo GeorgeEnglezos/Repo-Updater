@@ -38,6 +38,15 @@ void main() {
     expect(await sideload('a.apk'), isNull);
   });
 
+  test('adb that goes missing between its two runs is missing too', () async {
+    final real = runAdb;
+    addTearDown(() => runAdb = real);
+    runAdb = (exe, args, {environment}) async => args.first == 'devices'
+        ? ProcessResult(0, 0, 'List of devices attached\nR5CT1 device\n', '')
+        : throw const ProcessException('adb', [], 'not found');
+    expect(await sideload('a.apk'), isNull);
+  });
+
   test('installs on the one ready phone and names it', () async {
     final calls = fakeAdb('R5CT1 device usb:1-1 model:Pixel_7 device:y');
     expect(await sideload('C:/dl/a.apk'), (

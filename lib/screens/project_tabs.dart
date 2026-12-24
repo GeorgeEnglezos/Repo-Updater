@@ -58,37 +58,73 @@ class _ReleasePanel extends StatelessWidget {
 
 /// Tag, age and badges for one row of the Releases tab.
 class _ReleaseHeading extends StatelessWidget {
-  const _ReleaseHeading(this.release, this.window, this.now);
+  const _ReleaseHeading(
+    this.tag, {
+    required this.state,
+    required this.p,
+    this.release,
+    this.kept,
+  });
 
-  final Release release;
-  final Duration window;
-  final DateTime now;
+  final AppState state;
+  final Project p;
+  final String tag;
+
+  /// Null when the host's list doesn't have [tag].
+  final Release? release;
+
+  /// Set when a backup of [tag] is there to restore.
+  final KeptVersion? kept;
 
   @override
   Widget build(BuildContext context) {
     final t = context.ui;
-    final left = maturesIn(release, now: now, window: window);
-    return Wrap(
-      spacing: UiSpace.md,
-      runSpacing: UiSpace.xs,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    final now = state.clock();
+    final release = this.release;
+    final kept = this.kept;
+    final left = release == null
+        ? Duration.zero
+        : maturesIn(release, now: now, window: state.settings.window);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: UiSpace.xs,
       children: [
-        Text(
-          release.tag,
-          style: TextStyle(
-            fontFamily: UiFont.mono,
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
-            color: t.foreground,
+        Wrap(
+          spacing: UiSpace.md,
+          runSpacing: UiSpace.xs,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(tag, style: t.mono.copyWith(fontWeight: FontWeight.w600)),
+            if (release != null)
+              Text(
+                _published(release, now),
+                style: TextStyle(color: t.mutedForeground),
+              ),
+            if (tag == p.installedVersion) StatusChip('Installed', t.success),
+            if (p.savedTags.contains(tag))
+              StatusChip('Downloaded', t.mutedForeground),
+            if (kept != null) StatusChip('Backup kept', t.mutedForeground),
+            if (release?.isPrerelease ?? false)
+              StatusChip('Pre-release', t.warning),
+            if (left > Duration.zero) StatusChip(waitLabel(left), t.warning),
+          ],
+        ),
+        if (kept != null)
+          Align(
+            alignment: Alignment.centerRight,
+            child: OutlinedButton(
+              onPressed: state.installing(p.id)
+                  ? null
+                  : () => showRestoreDialog(
+                      context,
+                      state,
+                      p,
+                      kept,
+                      released: release?.publishedAt,
+                    ),
+              child: const Text('Restore'),
+            ),
           ),
-        ),
-        Text(
-          _published(release, now),
-          style: TextStyle(color: t.mutedForeground),
-        ),
-        if (release.isPrerelease) StatusChip('Pre-release', t.warning),
-        if (left > Duration.zero)
-          StatusChip('Ready in ${formatDuration(left)}', t.warning),
       ],
     );
   }
@@ -125,10 +161,9 @@ class _ReadmeTabState extends State<_ReadmeTab> {
         : _Panel(
             children: [
               if (snapshot.error case final e?)
-                ..._failed(
-                  context,
+                LoadFailed(
                   e is HostError ? e.plain : "Couldn't load the README.",
-                  () => setState(() {
+                  onRetry: () => setState(() {
                     _readme = widget.state.readmeFor(widget.p);
                   }),
                 )
@@ -166,7 +201,7 @@ class _AssetRow extends StatelessWidget {
           child: Text(
             asset.fileName,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontFamily: UiFont.mono, fontSize: 13),
+            style: t.monoSmall,
           ),
         ),
         if (assetFacts(asset) case final facts when facts.isNotEmpty) ...[
@@ -176,22 +211,26 @@ class _AssetRow extends StatelessWidget {
         if (asset.url.isNotEmpty)
           IconButton(
             tooltip: 'Download ${asset.fileName}',
-            icon: const Icon(Icons.download, size: 18),
+            icon: const Icon(Icons.download, size: UiSize.icon),
             onPressed: onDownload,
           ),
       ],
     );
     if (platforms.isEmpty) {
       return Padding(
-        padding: const EdgeInsets.only(left: UiSpace.md, top: 2, bottom: 2),
+        padding: const EdgeInsets.only(
+          left: UiSpace.md,
+          top: UiSpace.xxs,
+          bottom: UiSpace.xxs,
+        ),
         child: row,
       );
     }
     return Padding(
-      padding: const EdgeInsets.only(bottom: 2),
+      padding: const EdgeInsets.only(bottom: UiSpace.xxs),
       child: LabeledFrame(
         label: platforms.map((os) => osLabels[os] ?? os).join(' · '),
-        color: t.success,
+        color: t.foreground,
         child: row,
       ),
     );
@@ -217,13 +256,13 @@ class _Notes extends StatelessWidget {
         style: TextStyle(color: t.mutedForeground),
       );
     }
-    final body = TextStyle(color: t.foreground, fontSize: 14, height: 1.5);
+    final body = t.body.copyWith(height: 1.5);
     final heading = body.copyWith(fontWeight: FontWeight.w600);
     return MarkdownBody(
       data: markdown,
       selectable: true,
       onTapLink: (_, href, _) {
-        if (href != null) openLink(context, linkTarget(repo, href));
+        if (href != null) unawaited(openLink(context, linkTarget(repo, href)));
       },
       imageBuilder: (_, _, alt) =>
           Text(alt ?? '', style: TextStyle(color: t.mutedForeground)),
@@ -231,22 +270,19 @@ class _Notes extends StatelessWidget {
         p: body,
         listBullet: body,
         a: TextStyle(color: t.accent),
-        h1: heading.copyWith(fontSize: 18),
-        h2: heading.copyWith(fontSize: 16),
+        h1: t.pageTitle,
+        h2: t.cardTitle,
         h3: heading,
         h4: heading,
-        code: TextStyle(
-          color: t.foreground,
-          backgroundColor: t.muted,
-          fontFamily: UiFont.mono,
-          fontSize: 13,
-        ),
+        code: t.monoSmall.copyWith(backgroundColor: t.muted),
         codeblockDecoration: BoxDecoration(
           color: t.muted,
           borderRadius: BorderRadius.circular(UiRadius.control),
         ),
         blockquoteDecoration: BoxDecoration(
-          border: Border(left: BorderSide(color: t.outline, width: 2)),
+          border: Border(
+            left: BorderSide(color: t.outline, width: UiSize.thickLine),
+          ),
         ),
         horizontalRuleDecoration: BoxDecoration(
           border: Border(top: BorderSide(color: t.border)),
@@ -256,7 +292,7 @@ class _Notes extends StatelessWidget {
   }
 }
 
-/// Every release, newest first.
+/// Every release, newest first, with the one a backup can bring back.
 class _ReleasesTab extends StatefulWidget {
   const _ReleasesTab({required this.state, required this.p});
 
@@ -269,6 +305,19 @@ class _ReleasesTab extends StatefulWidget {
 
 class _ReleasesTabState extends State<_ReleasesTab> {
   late Future<FetchResult> _history = widget.state.historyFor(widget.p);
+  KeptVersion? _kept;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadKept());
+  }
+
+  Future<void> _loadKept() async {
+    final p = widget.p;
+    final kept = await widget.state.backupOf(p);
+    if (mounted && identical(p, widget.p)) setState(() => _kept = kept);
+  }
 
   // A check replaces the project and drops the cached history.
   @override
@@ -276,53 +325,102 @@ class _ReleasesTabState extends State<_ReleasesTab> {
     super.didUpdateWidget(old);
     if (!identical(old.p, widget.p)) {
       _history = widget.state.historyFor(widget.p);
+      // It belongs to the version before.
+      if (old.p.installedVersion != widget.p.installedVersion) _kept = null;
+      unawaited(_loadKept());
     }
   }
+
+  void _retry() => setState(() {
+    _history = widget.state.historyFor(widget.p);
+  });
+
+  /// The release in [listed] that [kept] is a copy of.
+  static Release? _releaseOf(KeptVersion? kept, List<Release> listed) =>
+      kept == null
+      ? null
+      : listed.where((r) => r.tag == kept.version).firstOrNull ??
+            listed.where((r) => isCopyOf(kept, r.tag)).firstOrNull;
 
   @override
   Widget build(BuildContext context) {
     final t = context.ui;
     final muted = TextStyle(color: t.mutedForeground);
-    final window = widget.state.settings.window;
+    final kept = _kept;
     return FutureBuilder(
       future: _history,
-      builder: (context, snapshot) => switch (snapshot.data) {
-        null => const _Loading(),
-        FetchFailed(:final error) => _Panel(
-          children: _failed(
-            context,
-            error.plain,
-            () => setState(() {
-              _history = widget.state.historyFor(widget.p);
-            }),
-          ),
-        ),
-        Fetched(:final info) when info.releases.isEmpty => _Panel(
-          children: [Text(noReleasesYet, style: muted)],
-        ),
-        Fetched(:final info) => _Panel(
+      builder: (context, snapshot) {
+        final data = snapshot.data;
+        if (data == null && !snapshot.hasError) return const _Loading();
+        final releases = data is Fetched
+            ? data.info.releases
+            : const <Release>[];
+        final keptRelease = _releaseOf(kept, releases);
+        return _Panel(
           children: [
-            for (final (i, r) in newestFirst(info.releases).indexed) ...[
-              if (i > 0) const Divider(),
-              _Fold(
-                id: '${widget.p.id}:release:${r.tag}',
-                title: _ReleaseHeading(r, window, widget.state.clock()),
+            switch (data) {
+              null => LoadFailed(
+                "Couldn't load the releases.",
+                onRetry: _retry,
+              ),
+              FetchFailed(:final error) => LoadFailed(
+                error.plain,
+                onRetry: _retry,
+              ),
+              Fetched() when releases.isEmpty => Text(
+                noReleasesYet,
+                style: muted,
+              ),
+              Fetched() => Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (r.assets.isEmpty)
-                    Text(_noFiles, style: muted)
-                  else
-                    for (final a in r.assets)
-                      _AssetRow(
-                        a,
-                        onDownload: _downloader(widget.state, widget.p, r, a),
+                  for (final (i, r) in newestFirst(releases).indexed) ...[
+                    if (i > 0) const Divider(),
+                    _Fold(
+                      id: '${widget.p.id}:release:${r.tag}',
+                      title: _ReleaseHeading(
+                        r.tag,
+                        state: widget.state,
+                        p: widget.p,
+                        release: r,
+                        kept: r == keptRelease
+                            ? KeptVersion(r.tag, program: kept!.program)
+                            : null,
                       ),
-                  const SizedBox(height: UiSpace.md),
-                  _Notes(r.notesMarkdown, repo: repoUrl(widget.p)),
+                      children: [
+                        if (r.assets.isEmpty)
+                          Text(_noFiles, style: muted)
+                        else
+                          for (final a in r.assets)
+                            _AssetRow(
+                              a,
+                              onDownload: _downloader(
+                                widget.state,
+                                widget.p,
+                                r,
+                                a,
+                              ),
+                            ),
+                        const SizedBox(height: UiSpace.md),
+                        _Notes(r.notesMarkdown, repo: repoUrl(widget.p)),
+                      ],
+                    ),
+                  ],
                 ],
+              ),
+            },
+            // It can be restored whatever the host says.
+            if (kept != null && keptRelease == null) ...[
+              const Divider(),
+              _ReleaseHeading(
+                kept.version,
+                state: widget.state,
+                p: widget.p,
+                kept: kept,
               ),
             ],
           ],
-        ),
+        );
       },
     );
   }
@@ -338,16 +436,6 @@ class _SettingsTab extends StatelessWidget {
   final AppState state;
   final Project p;
   final VoidCallback onClose;
-
-  Future<void> _confirmRemove(BuildContext context) async {
-    final messenger = ScaffoldMessenger.of(context);
-    final choice = await confirmRemove(context, state, [p]);
-    if (choice == null) return;
-    // The window may have been resized while the dialog was open; the answer
-    // still stands.
-    if (context.mounted) onClose();
-    await removeAs(messenger, state, [p], choice);
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -376,6 +464,22 @@ class _SettingsTab extends StatelessWidget {
                   ? null
                   : (v) => state.setAutoDownload(p.id, v ?? false),
             ),
+            // The rules of the project menu's Auto-install.
+            if (!isAndroid && state.installsHere(p))
+              CheckTile(
+                title: const Text('Auto-install'),
+                subtitle: Text(
+                  !p.autoInstall && !state.canAutoInstall(p)
+                      ? 'Needs a silent installer.'
+                      : state.settings.autoInstall
+                      ? 'Installs new releases once they are downloaded.'
+                      : 'Off in Settings for every project.',
+                ),
+                value: p.autoInstall,
+                onChanged: p.autoInstall || state.canAutoInstall(p)
+                    ? (v) => state.setAutoInstallFor([p.id], v ?? false)
+                    : null,
+              ),
             if (!isAndroid)
               CheckTile(
                 title: const Text('Download only'),
@@ -399,13 +503,15 @@ class _SettingsTab extends StatelessWidget {
                 ),
                 value: p.platforms == null,
                 onChanged: (on) => setPlatformsOf(context, state, {
-                  p: on ?? false ? null : state.platformsFor(p),
+                  p: on ?? false
+                      ? null
+                      : startingPlatforms(p, state.platformsFor(p)),
                 }),
               ),
               if (p.platforms case final chosen?)
-                for (final MapEntry(key: os, value: name) in osLabels.entries)
+                for (final os in offeredPlatforms([p]))
                   CheckTile(
-                    title: Text(name),
+                    title: Text(osLabels[os]!),
                     value: chosen.contains(os),
                     // One always stays ticked.
                     onChanged: isLastPlatform(chosen, os)
@@ -432,6 +538,26 @@ class _SettingsTab extends StatelessWidget {
               ),
             ],
           ),
+          const SizedBox(height: UiSpace.lg),
+          _Panel(
+            title: 'Old releases',
+            children: [
+              Text(
+                'What happens to a download once a newer one is in. '
+                'App default: ${state.settings.oldReleases.label}.',
+                style: TextStyle(color: t.mutedForeground),
+              ),
+              const SizedBox(height: UiSpace.sm),
+              Segments<OldReleases?>(
+                options: {
+                  null: 'App default',
+                  for (final o in OldReleases.values) o: o.label,
+                },
+                value: p.oldReleases,
+                onChanged: (o) => state.setOldReleases(p.id, o),
+              ),
+            ],
+          ),
         ],
         const SizedBox(height: UiSpace.lg),
         _Panel(
@@ -453,8 +579,16 @@ class _SettingsTab extends StatelessWidget {
         ),
         const SizedBox(height: UiSpace.lg),
         OutlinedButton(
-          style: destructiveStyle(t),
-          onPressed: () => _confirmRemove(context),
+          style: t.destructiveButton,
+          onPressed: removeAction(
+            context,
+            state,
+            [p],
+            // A window resized while the dialog was open has replaced this.
+            onRemoved: () {
+              if (context.mounted) onClose();
+            },
+          ).run,
           child: const Text('Remove from library'),
         ),
       ],
@@ -515,10 +649,7 @@ class _Fold extends StatelessWidget {
       // Keeps the open or closed state when a tab switch rebuilds the fold.
       key: PageStorageKey(id),
       initiallyExpanded: open,
-      title: DefaultTextStyle.merge(
-        style: const TextStyle(fontSize: 14),
-        child: title,
-      ),
+      title: DefaultTextStyle.merge(style: t.body, child: title),
       dense: true,
       tilePadding: EdgeInsets.zero,
       childrenPadding: const EdgeInsets.only(bottom: UiSpace.sm),
@@ -561,14 +692,3 @@ class _Loading extends StatelessWidget {
     ),
   );
 }
-
-/// What a tab shows when its content could not be fetched.
-List<Widget> _failed(
-  BuildContext context,
-  String message,
-  VoidCallback retry,
-) => [
-  Text(message, style: TextStyle(color: context.ui.error)),
-  const SizedBox(height: UiSpace.md),
-  OutlinedButton(onPressed: retry, child: const Text('Retry')),
-];

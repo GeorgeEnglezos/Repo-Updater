@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/app_state.dart' show AddReport;
+import '../services/format.dart';
 import '../theme/ui_tokens.dart';
 
 /// How far an add has come, with a way to end it. What is in stays in.
@@ -27,14 +28,14 @@ class ImportProgress extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: UiSpace.xs,
           children: [
-            Text(total == 0 ? 'Reading the list' : 'Adding $done of $total'),
+            Text(total == 0 ? 'Reading the list...' : 'Adding $done of $total'),
             LinearProgressIndicator(value: total == 0 ? null : done / total),
           ],
         ),
       ),
       OutlinedButton(
         onPressed: onStop,
-        child: Text(onStop == null ? 'Stopping' : 'Stop'),
+        child: Text(onStop == null ? 'Stopping...' : 'Stop'),
       ),
     ],
   );
@@ -45,8 +46,7 @@ String importSummary(AddReport report) {
   // Projects already in the library still join the new folder.
   final count = report.added.length + report.joined;
   final stopped = report.untried.isEmpty ? '' : ' Stopped before the rest.';
-  final added =
-      'Imported $count ${count == 1 ? 'project' : 'projects'}.$stopped';
+  final added = 'Imported ${plural(count, 'project')}.$stopped';
   if (report.failed.isEmpty) return added;
   return [
     '$added ${report.failed.length} couldn\'t be added:',

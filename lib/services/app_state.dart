@@ -5,7 +5,8 @@ import 'dart:io'
         File,
         FileSystemEntity,
         FileSystemEntityType,
-        FileSystemException;
+        FileSystemException,
+        ProcessException;
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
@@ -15,12 +16,14 @@ import 'accounts.dart';
 import 'asset_picker.dart';
 import 'build_info.dart';
 import 'cleanup.dart';
+import 'device.dart';
 import 'downloads.dart';
 import 'format.dart';
 import 'hosts.dart';
 import 'installer.dart';
 import 'library_store.dart';
 import 'links.dart';
+import 'maturity.dart';
 import 'notifications.dart';
 import 'repo_ref.dart';
 import 'self_update.dart';
@@ -59,21 +62,21 @@ class Waiting {
   final Duration left;
 
   /// Said beside the release on offer, in the list and in its notification.
-  String get note =>
-      '${release.tag} is newer, ready in ${formatShortDuration(left)}';
+  String get note => '${release.tag} is newer, ${readyIn(left)}';
 }
 
 /// The one source of truth the screens read. It owns the library, saves
 /// every change, and runs checks through an [UpdateChecker]. Nothing here
 /// throws to the UI: failures land in [notice] or [errorFor].
 class AppState extends ChangeNotifier {
-  /// How long to wait between tries while offline, for a connection the
+  /// How long to wait between tries while no host answers, for a connection the
   /// system doesn't announce.
-  static const offlineRetry = Duration(minutes: 15);
+  static const noAnswerRetry = Duration(minutes: 15);
 
   AppState({
     required this.checkerFor,
     this.store,
+    this.libraryLost = false,
     this.readCliToken,
     AccountStore? accountStore,
     Future<TokenCheck> Function(Host, String)? checkToken,
@@ -85,13 +88,16 @@ class AppState extends ChangeNotifier {
     this.isMetered,
     this.fetchSelf,
     this.onSettings,
-    this.hasTray = false,
+    this.loginItemOn,
+    this.setLoginItem,
+    bool hasTray = false,
     this.background = false,
     this.clock = DateTime.now,
     DownloadService? downloads,
     InstallService? installs,
     LibraryData initial = const LibraryData(),
-  }) : downloads = downloads ?? DownloadService(),
+  }) : _hasTray = hasTray,
+       downloads = downloads ?? DownloadService(),
        installs = installs ?? InstallService(),
        _folders = [...initial.folders],
        _projects = [...initial.projects],
@@ -108,11 +114,15 @@ class AppState extends ChangeNotifier {
     )..addListener(notifyListeners);
     this.downloads
       ..maxActive = _settings.maxDownloads
+      ..keepsPrevious = _keepsPrevious
       ..onFinished = _downloaded
+      ..onPausedChanged = _save
       ..addListener(notifyListeners);
+    unawaited(this.downloads.restore(initial.downloads));
     this.downloads.failures.listen(_downloadFailed);
     this.installs
       ..onInstalled = _installed
+      ..saveLibrary = _save
       ..onUnwatchedFailure = _installFailed
       ..addListener(notifyListeners);
   }
@@ -167,11 +177,61 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Tells the platform side about changed settings (schedule, login item).
+  /// Tells the platform side about changed settings (Android's schedule).
   final void Function(Settings)? onSettings;
 
-  /// The app can live in a tray or menu bar: desktop, outside tests.
-  final bool hasTray;
+  /// Asks the system whether it starts the app at sign-in. Null where that
+  /// can't be set.
+  final Future<bool> Function()? loginItemOn;
+
+  /// Has the system start the app at sign-in, or no longer. Answers whether
+  /// it does now. Null where that can't be set.
+  final Future<bool> Function(bool on)? setLoginItem;
+
+  /// Why the last [setLaunchAtLogin] changed nothing, for its row.
+  String? get loginProblem => _loginProblem;
+  String? _loginProblem;
+
+  /// Takes over what the system does at sign-in, which can be changed there
+  /// too. Only the user's switch, [setLaunchAtLogin], changes the system.
+  Future<void> refreshLaunchAtLogin() async {
+    try {
+      final now = await loginItemOn?.call();
+      if (now == null || now == _settings.launchAtLogin) return;
+      await updateSettings(_settings.copyWith(launchAtLogin: now));
+    } on Object catch (e) {
+      debugPrint('The login item could not be read: $e');
+    }
+  }
+
+  /// Turns starting at sign-in on or off. The setting keeps what the system
+  /// does, which is not always what was asked.
+  Future<void> setLaunchAtLogin(bool on) async {
+    var now = _settings.launchAtLogin;
+    try {
+      now = await setLoginItem?.call(on) ?? now;
+    } on Object catch (e) {
+      debugPrint('The login item could not be changed: $e');
+      // Asked for but not there: a setting left on would claim it is.
+      if (on) now = false;
+    }
+    _loginProblem = now == on
+        ? null
+        : "Couldn't turn this ${on ? 'on' : 'off'}. Change it in your "
+              "system's own startup settings.";
+    if (now == _settings.launchAtLogin) return notifyListeners();
+    await updateSettings(_settings.copyWith(launchAtLogin: now));
+  }
+
+  /// The app is in a tray or menu bar, so it can run without its window. Set
+  /// once that is up: not every desktop has one.
+  bool get hasTray => _hasTray;
+  bool _hasTray;
+  set hasTray(bool value) {
+    _hasTray = value;
+    notifyListeners();
+  }
+
   final DateTime Function() clock;
 
   /// Builds a checker for the current settings (wait time, pre-releases).
@@ -179,6 +239,9 @@ class AppState extends ChangeNotifier {
 
   /// Null in tests that do not need persistence.
   final LibraryStore? store;
+
+  /// There is a library, but it could not be found this time.
+  final bool libraryLost;
 
   /// Asks the GitHub CLI for its token. Only used here to report its status.
   final Future<String?> Function()? readCliToken;
@@ -204,8 +267,12 @@ class AppState extends ChangeNotifier {
   final _checkedAt = <String, DateTime>{};
   final _askedAt = <String, DateTime>{};
   String? _notice;
+
+  /// Hosts that answered none of their projects in the last full round nor
+  /// anything since, and whether to still say so.
+  final _down = <String, bool>{};
   final _errors = <String, HostError>{};
-  final _waiting = <String, Waiting>{};
+  final _waiting = <String, Release>{};
   final _history = <String, Future<FetchResult>>{};
   final _readmes = <String, Future<String?>>{};
   bool? _cliReady;
@@ -234,7 +301,7 @@ class AppState extends ChangeNotifier {
   /// out from the library each time, so a superseded one simply stops being
   /// due.
   final _notes = <Note>[];
-  DateTime? _offlineAt;
+  DateTime? _noAnswerAt;
   final _syncing = <String>{};
   bool _networkBack = false;
   Timer? _noteTimer;
@@ -268,11 +335,11 @@ class AppState extends ChangeNotifier {
   }
 
   /// Whether an automatic check should run, in a session begun at [started].
-  /// Offline, it tries again soon rather than waiting a full interval.
+  /// After [noAnswer], it tries again soon rather than waiting a full interval.
   bool checkIsDue(DateTime started) {
-    final offlineAt = _offlineAt;
-    if (offlineAt != null) {
-      return clock().difference(offlineAt) >= offlineRetry;
+    final noAnswerAt = _noAnswerAt;
+    if (noAnswerAt != null) {
+      return clock().difference(noAnswerAt) >= noAnswerRetry;
     }
     final last = _settings.lastCheck;
     // With Check on app start off, a long closed app waits one interval.
@@ -282,15 +349,16 @@ class AppState extends ChangeNotifier {
     return checkDue(clock(), _settings, since);
   }
 
-  /// The last round reached no host. Old data stays until one does.
-  bool get offline => _offlineAt != null;
+  /// The last round got no answer from any host. Old data stays until one
+  /// does.
+  bool get noAnswer => _noAnswerAt != null;
 
   /// The system found a network: catches up if a round missed out. A round
   /// under way may have failed before it came back, so that one answers later.
   void backOnline() {
     if (_checking) {
       _networkBack = true;
-    } else if (offline) {
+    } else if (noAnswer) {
       unawaited(autoCheck());
     }
   }
@@ -328,7 +396,16 @@ class AppState extends ChangeNotifier {
   }
 
   Future<bool> _autoAllowed() async =>
-      !paused && !(_settings.unmeteredOnly && await isMetered?.call() == true);
+      !paused &&
+      // Setup is still up: nothing is there to check yet.
+      !_firstRun &&
+      !_keepsQuiet &&
+      !(_settings.unmeteredOnly && await isMetered?.call() == true);
+
+  /// A background run that can't save tells nothing: the next one, or the app
+  /// that has opened since, would tell the same updates again.
+  bool get _keepsQuiet =>
+      background && (savingHeld != null || !(store?.writable ?? true));
 
   @override
   void dispose() {
@@ -346,13 +423,14 @@ class AppState extends ChangeNotifier {
   }
 
   /// An update that hasn't been announced. Nothing to say about one whose
-  /// file is on its way or already here: that has its own notification.
+  /// file is on its way or already here: that has its own notification. One
+  /// paused on an older release says nothing about this one.
   bool _unannounced(Project p) {
     final tag = p.latestRelease?.tag;
     return p.state == ProjectState.updateAvailable &&
         tag != p.notifiedTag &&
         tag != p.downloadedTag &&
-        downloads.of(p.id) == null;
+        downloads.of(p.id)?.tag != tag;
   }
 
   void _queue(Note note) {
@@ -365,15 +443,15 @@ class AppState extends ChangeNotifier {
     try {
       await notify?.call(note);
     } on Object {
-      // The in-app badge and inbox still say the same thing.
+      // The in-app badge and the Updates page still say the same thing.
     }
   }
 
-  /// Sends whatever is due. Only mature releases ever reach
-  /// this, because only those get [ProjectState.updateAvailable].
+  /// Sends whatever is due. Only mature releases are announced, because only
+  /// those get [ProjectState.updateAvailable].
   Future<void> _deliver() async {
     final now = clock();
-    if (!_settings.notificationsOn) return _notes.clear();
+    if (!_settings.notificationsOn || _keepsQuiet) return _notes.clear();
     final held = _notes.toList();
     _notes.clear();
     // Blocked, an update can't be told yet: it waits instead of counting as
@@ -381,14 +459,25 @@ class AppState extends ChangeNotifier {
     final ready = _notificationsBlocked
         ? <Project>[]
         : _projects.where(_unannounced).toList();
+    if (held.isEmpty && ready.isEmpty) return;
     for (final p in ready) {
-      _replace(p.copyWith(notifiedTag: p.latestRelease!.tag));
+      _edit(p.id, (x) => x.copyWith(notifiedTag: p.latestRelease!.tag));
     }
+    // Saved before it is said, so an app that opens meanwhile reads it as told.
+    final saved = await _save();
+    if (background && !saved) return;
     for (final note in held) {
       await _send(note);
     }
-    if (ready.length == 1) {
-      final p = ready.single;
+    // One removed, skipped or fetched while those went out is no longer news.
+    final offered = [
+      for (final p in _known(ready.map((p) => p.id)))
+        if (p.state == ProjectState.updateAvailable &&
+            p.latestRelease?.tag != p.downloadedTag)
+          p,
+    ];
+    if (offered.length == 1) {
+      final p = offered.single;
       final waiting = waitingFor(p.id);
       await _send(
         updateNote(
@@ -398,11 +487,10 @@ class AppState extends ChangeNotifier {
           newer: waiting == null ? null : '${waiting.note}.',
         ),
       );
-    } else if (ready.isNotEmpty) {
+    } else if (offered.isNotEmpty) {
       final installed = _projects.where(_canUpdate).length;
-      await _send(digestNote(ready, installed: installed));
+      await _send(digestNote(offered, installed: installed));
     }
-    if (ready.isNotEmpty) await _changed();
   }
 
   /// A notification's button or body was pressed. [tag] is the release it
@@ -429,8 +517,8 @@ class AppState extends ChangeNotifier {
         if (p != null) unawaited(openFolder(openFolderFor(p)));
       case NoteAction.retry:
         if (p == null) return;
-        // Jobs live in memory, so a restart or a cancel leaves none to resume,
-        // and so does a retry that already worked from the card.
+        // None to resume after a restart, which keeps only paused jobs, a
+        // cancel, or a retry that already worked from the card.
         if (downloads.of(p.id) != null) {
           _announced.add(p.id);
           downloads.resume(p.id);
@@ -472,7 +560,7 @@ class AppState extends ChangeNotifier {
             (needsFileChoice(p) || canDownload(p)));
   }
 
-  /// Brings [p] up to date: a linked app gets its install sheet once the file
+  /// Brings [p] up to date: a linked app gets its install dialog once the file
   /// is in, and a file that is already here goes straight to it.
   void _updateCopy(Project p) {
     if (readyToInstall(p)) {
@@ -506,13 +594,17 @@ class AppState extends ChangeNotifier {
     ),
   );
 
-  void _installFailed(InstallRequest r, InstallFailure failure) => _queue(
-    problemNote(
-      "Couldn't install ${r.projectName}",
-      failure.reason,
-      r.projectId,
-    ),
-  );
+  void _installFailed(InstallRequest r, InstallFailure failure) {
+    // Removed meanwhile: there is no card left to show it on.
+    if (byId(r.projectId) == null) return installs.dismiss(r.projectId);
+    _queue(
+      problemNote(
+        "Couldn't install ${r.projectName}",
+        failure.reason,
+        r.projectId,
+      ),
+    );
+  }
 
   /// Whether the GitHub CLI is installed and signed in. Null until known.
   bool? get cliReady => _cliReady;
@@ -526,7 +618,8 @@ class AppState extends ChangeNotifier {
 
   static const noCliSignIn = 'GitHub CLI is not installed or not signed in.';
 
-  /// No library was saved yet, so the setup wizard is due.
+  /// No library was saved yet, so the setup wizard is due. Nothing is saved
+  /// until it ends, or it would not show at the next start.
   bool get firstRun => _firstRun;
 
   /// Saves the library, so the setup wizard isn't shown again.
@@ -583,12 +676,49 @@ class AppState extends ChangeNotifier {
   DateTime? get lastChecked => _settings.lastCheck;
 
   /// Something the user should know that is not tied to one project
-  /// (a failed save, entries that could not be read).
-  String? get notice => _notice;
+  /// (a failed save, entries that could not be read, a host that is down).
+  String? get notice => _notice ?? _downNotice;
+
+  String? get _downNotice {
+    final checked = {
+      for (final p in _projects)
+        if (p.checksEnabled) hostLabel(p),
+    };
+    final hosts = [
+      for (final MapEntry(:key, value: show) in _down.entries)
+        if (show && checked.contains(key)) key,
+    ];
+    if (hosts.isEmpty) return null;
+    final last = hosts.removeLast();
+    final names = hosts.isEmpty ? last : '${hosts.join(', ')} and $last';
+    return 'The last check got no answer from $names. Projects there keep '
+        'their last known state and are checked again later.';
+  }
 
   void dismissNotice() {
+    if (_notice == null) {
+      // Not again until the host has answered in between.
+      _down.updateAll((_, _) => false);
+    }
     _notice = null;
     notifyListeners();
+  }
+
+  /// After a full round: one notice for a host that is down, not one per
+  /// project. Its next answer takes that back, in [_record].
+  void _noteDown(List<CheckResult> results) {
+    final asked = results.where((r) => r.project.checksEnabled);
+    final silent = {for (final r in asked) hostLabel(r.project)}
+      ..removeAll([
+        for (final r in asked)
+          if (!(r.error?.noAnswer ?? false)) hostLabel(r.project),
+      ]);
+    _down.removeWhere((host, _) => !silent.contains(host));
+    // Nothing reached at all is this device's connection, not the hosts.
+    if (asked.every((r) => r.error?.kind == HostErrorKind.network)) return;
+    for (final host in silent) {
+      _down.putIfAbsent(host, () => true);
+    }
   }
 
   /// Why the last check of a project failed, if it did.
@@ -617,7 +747,16 @@ class AppState extends ChangeNotifier {
     return newest;
   }
 
-  Waiting? waitingFor(String id) => _waiting[id];
+  /// Counted now, not at the check, so every screen shows the same wait.
+  Waiting? waitingFor(String id) {
+    final release = _waiting[id];
+    return release == null
+        ? null
+        : Waiting(
+            release,
+            maturesIn(release, now: clock(), window: _settings.window),
+          );
+  }
 
   /// Whether the Updates page has anything to show for [p].
   bool onUpdates(Project p) =>
@@ -627,7 +766,19 @@ class AppState extends ChangeNotifier {
         ProjectState.error,
       }.contains(p.state) ||
       errorFor(p.id) != null ||
-      installFailed(p.id) != null;
+      installFailed(p.id) != null ||
+      asksWhichProgram(p);
+
+  /// Several programs changed during [p]'s install, and the user hasn't said
+  /// yet which one it is.
+  bool asksWhichProgram(Project p) => canChooseProgram(p) && !p.app!.unlinked;
+
+  /// There are programs [p] could be: it is asked about, or was left unlinked.
+  bool canChooseProgram(Project p) => p.app?.candidates.isNotEmpty ?? false;
+
+  /// Whether [id] has an install under way, or its dialog open on the result.
+  bool installing(String id) =>
+      installs.of(id) != null && installFailed(id) == null;
 
   /// Why [id]'s last install failed, until it is dismissed or tried again.
   InstallFailure? installFailed(String id) {
@@ -640,22 +791,30 @@ class AppState extends ChangeNotifier {
       _history[p.id] ??= _loadHistory(p);
 
   Future<FetchResult> _loadHistory(Project p) async {
-    final r = await checkerFor(
-      _settings,
-    ).hosts[p.host]!.fetch(refOf(p), allReleases: true);
-    if (r is FetchFailed) _history.remove(p.id);
-    return r;
+    try {
+      final r = await checkerFor(
+        _settings,
+      ).hosts[p.host]!.fetch(refOf(p), allReleases: true);
+      if (r is FetchFailed) unawaited(_history.remove(p.id));
+      return r;
+    } on Object {
+      unawaited(_history.remove(p.id));
+      rethrow;
+    }
   }
 
   /// The README, for the README tab. Asked once until the next check; a
   /// failure is asked again next time.
-  Future<String?> readmeFor(Project p) => _readmes[p.id] ??=
-      (checkerFor(_settings).hosts[p.host]?.readme(refOf(p)) ??
-            Future<String?>.value())
-        ..catchError((Object _) {
-          _readmes.remove(p.id);
-          return null;
-        });
+  Future<String?> readmeFor(Project p) => _readmes[p.id] ??= _loadReadme(p);
+
+  Future<String?> _loadReadme(Project p) async {
+    try {
+      return await checkerFor(_settings).hosts[p.host]?.readme(refOf(p));
+    } on Object {
+      unawaited(_readmes.remove(p.id));
+      rethrow;
+    }
+  }
 
   List<Project> inFolder(String folderId) =>
       _projects.where((p) => p.folderIds.contains(folderId)).toList();
@@ -671,8 +830,13 @@ class AppState extends ChangeNotifier {
 
   /// Hosts ignore case in repo paths, so `Acme/App` and `acme/app` are one.
   Project? byId(String id) {
+    final i = _indexOf(id);
+    return i < 0 ? null : _projects[i];
+  }
+
+  int _indexOf(String id) {
     final wanted = id.toLowerCase();
-    return _projects.where((p) => p.id.toLowerCase() == wanted).firstOrNull;
+    return _projects.indexWhere((p) => p.id.toLowerCase() == wanted);
   }
 
   Folder? folderById(String id) =>
@@ -686,27 +850,81 @@ class AppState extends ChangeNotifier {
     await accounts.load();
     final store = this.store;
     if (store == null) return;
-    final found = await store.file.exists();
+    try {
+      await _loadLibrary(store);
+    } on Object catch (e, stack) {
+      debugPrint('The library could not be loaded: $e\n$stack');
+      const nothing = LibraryData(problem: LoadProblem.unreadable);
+      _take(nothing, store.file, chosen: store.chosen);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _loadLibrary(LibraryStore store) async {
+    final found = await store.peek(store.file);
+    final missing = found.problem == LoadProblem.missing;
+    _firstRun = missing && store.chosen.isEmpty;
+    // A background check has no screen to say that a file was set aside, so
+    // it leaves that to the app.
+    _take(
+      background && !found.canReplaceFile
+          ? found
+          : await store.keep(store.file, found),
+      store.file,
+    );
     // A chosen folder without its library is more likely an unplugged drive
     // than a new install.
-    _lost = !found && store.chosen.isNotEmpty;
-    _firstRun = !found && !_lost;
-    _take(await store.load());
-    if (_lost) {
-      _notice =
-          'No library found in ${store.chosen}. Connect that drive and '
-          'restart, or pick a download folder in Settings.';
+    if (missing && store.chosen.isNotEmpty) {
+      _held = (
+        file: store.file.path,
+        why:
+            'No library was found in ${store.chosen}. Connect that drive, then '
+            'quit Repo Updater and open it again, or pick a download folder in '
+            'Settings.',
+      );
     }
-    if (store.notice case final note?) _notice = note;
+    _sayReplaced(store);
     notifyListeners();
   }
 
-  /// The library wasn't in its folder at start. Saving there could put an
-  /// empty library over the real one once the drive is back, so nothing is
-  /// saved there until a folder is picked.
-  bool _lost = false;
+  /// Says that [store] set another library aside, after what [_notice] says.
+  void _sayReplaced(LibraryStore store) {
+    final said = store.takeNotice();
+    if (said == null) return;
+    _notice = [?_notice, said].join('\n\n');
+    notifyListeners();
+  }
 
-  void _take(LibraryData data) {
+  /// The library file that wasn't there or couldn't be read, when no copy of
+  /// it was made, and what the user can do about it. Saving could put an
+  /// empty library over the real one, so nothing is saved there until another
+  /// folder is picked.
+  ({String file, String why})? _held;
+
+  /// Why nothing is being saved, for as long as that lasts. Null when changes
+  /// are saved as usual.
+  String? get savingHeld {
+    if (libraryLost) {
+      return 'Your library could not be found, and nothing you change is being '
+          'saved. Quit Repo Updater and open it again.';
+    }
+    final held = _held;
+    final s = store;
+    return s == null || held == null || !path.equals(held.file, _saveTo(s).path)
+        ? null
+        : 'Nothing you change is being saved. ${held.why}';
+  }
+
+  /// The file the next save goes to.
+  File _saveTo(LibraryStore s) =>
+      s.pointer == null ? s.file : _libraryIn(_settings.downloadFolder);
+
+  /// Uses [data], as read from [file]. [chosen] is the download folder it is
+  /// in, when another one than its settings say.
+  void _take(LibraryData data, File file, {String? chosen}) {
+    final said = _loadNotice(data, file);
+    _held = data.canReplaceFile ? null : (file: file.path, why: said!);
+    if (_held == null) _notice = said ?? _notice;
     _folders
       ..clear()
       ..addAll(data.folders);
@@ -716,55 +934,107 @@ class AppState extends ChangeNotifier {
     _keptApps
       ..clear()
       ..addAll(data.keptApps);
-    _settings = data.settings;
+    _settings = data.settings.copyWith(downloadFolder: chosen);
     downloads.maxActive = _settings.maxDownloads;
-    if (data.skippedEntries > 0) {
-      _notice =
-          '${data.skippedEntries} saved entries could not be read and were left out. '
-          'A backup of the library file was kept next to it.';
-    }
+    unawaited(downloads.restore(data.downloads));
+  }
+
+  /// What the user should know about reading [file], or null when all is well.
+  /// Without a copy of what could not be used, it is why saving is held.
+  static String? _loadNotice(LibraryData data, File file) {
+    final kept = data.keptAs;
+    final skipped = data.skippedEntries;
+    final entries = skipped == 1
+        ? '1 saved entry could not be read and was left out.'
+        : '$skipped saved entries could not be read and were left out.';
+    return switch (data.problem) {
+      LoadProblem.unreadable =>
+        "Your library couldn't be opened, as another program, such as an "
+            'antivirus or backup tool, may be using it. Close that program, '
+            'then quit Repo Updater and open it again. The library is still '
+            'in ${file.path}, unchanged.',
+      LoadProblem.damaged when kept != null =>
+        "Your library file is damaged and couldn't be read, so the library "
+            'starts empty. The old file is kept as $kept.',
+      LoadProblem.damaged =>
+        "Your library file is damaged and couldn't be read. It is still in "
+            '${file.path}. Move it somewhere else, then quit Repo Updater and '
+            'open it again.',
+      LoadProblem.missing => null,
+      null when skipped == 0 => null,
+      null when kept != null =>
+        '$entries A backup of the library file was kept next to it.',
+      null =>
+        "$entries The library file couldn't be backed up. Check that "
+            '${file.parent.path} has free space and allows changes, then quit '
+            'Repo Updater and open it again.',
+    };
   }
 
   /// The download folder [chosen] stands for: the default when empty.
-  String rootOf(String chosen) => chosen.isEmpty ? defaultDownloadRoot : chosen;
+  String rootOf(String chosen) =>
+      LibraryStore.rootOf(chosen, defaultDownloadRoot);
 
   File _libraryIn(String chosen) =>
       File(path.join(rootOf(chosen), LibraryStore.fileName));
 
   /// How many projects the library in download folder [chosen] holds, when
-  /// it has one other than this one, as one synced from another device.
+  /// it has one other than this one, as one copied from another device.
   Future<int?> libraryIn(String chosen) async {
     final s = store;
     final file = _libraryIn(chosen);
     if (s?.pointer == null) return null;
-    // A lost library is no longer this one: the drive may be back.
-    if (path.equals(file.path, s!.file.path) && !_lost) return null;
-    if (!await file.exists()) return null;
-    final data = await s.read(file);
-    // A file that wasn't a library is set aside by the read.
-    return await file.exists() ? data.projects.length : null;
+    // One that didn't load is no longer this one: the drive may be back.
+    if (path.equals(file.path, s!.file.path) && _held == null) {
+      return null;
+    }
+    final data = await s.peek(file);
+    return data.problem == null ? data.projects.length : null;
   }
 
   /// Uses the library in download folder [chosen] in place of this one,
-  /// which stays where it is.
-  Future<void> useLibraryIn(String chosen) async {
+  /// which stays where it is. False, with a [notice] and that folder left
+  /// alone, when it can't be used.
+  Future<bool> useLibraryIn(String chosen) async {
     final s = store!;
     final file = _libraryIn(chosen);
-    final data = await s.read(file);
+    final found = await s.peek(file);
+    if (found.problem case final problem?) {
+      final why = switch (problem) {
+        LoadProblem.missing => 'is no longer there',
+        LoadProblem.unreadable =>
+          "can't be opened, as another program may be using it",
+        LoadProblem.damaged => "is damaged and can't be used",
+      };
+      _notice =
+          'The library in ${file.parent.path} $why. Your current library '
+          'stays open.';
+      notifyListeners();
+      return false;
+    }
+    final data = await s.keep(file, found);
     // Together, so no save in between puts this library over that one.
     final pointed = s.switchTo(chosen, file);
-    _take(data);
-    _settings = _settings.copyWith(downloadFolder: chosen);
+    _take(data, file, chosen: chosen);
     _firstRun = false;
-    _lost = false;
     onSettings?.call(_settings);
     notifyListeners();
+    unawaited(refreshLaunchAtLogin());
     try {
       await pointed;
-    } on Object catch (e) {
-      _notice = 'Could not remember the library folder: $e';
-      notifyListeners();
+    } on FolderNotRemembered catch (e) {
+      _sayNotRemembered(e);
     }
+    return true;
+  }
+
+  void _sayNotRemembered(FolderNotRemembered e) {
+    debugPrint('$e');
+    _notice =
+        'This library is open, but its folder could not be remembered. '
+        'Repo Updater tries again with your next change. Until that works, '
+        'it opens the old library when it starts.';
+    notifyListeners();
   }
 
   /// Every word must match (AND). `tag:x` matches a tag exactly; other words
@@ -799,8 +1069,7 @@ class AppState extends ChangeNotifier {
     }).toList();
   }
 
-  /// Adds every repository link in [text] (one per line, or separated by
-  /// spaces or commas). Each is checked against its host first: a repo the
+  /// Adds every repository link in [text], as [splitLinks] finds them. Each is checked against its host first: a repo the
   /// host says does not exist is not added; one that cannot be reached right
   /// now (offline, rate limited) is added and checked again later. A user,
   /// organization or group link goes into its own folder, not [folderId].
@@ -818,12 +1087,10 @@ class AppState extends ChangeNotifier {
     final invalid = <String>[];
     final failed = <String, String>{};
     final untried = <String>[];
+    var joined = 0;
     final seen = <String>{};
 
-    final tokens = text
-        .split(RegExp(r'[\s,]+'))
-        .where((t) => t.isNotEmpty)
-        .toList();
+    final tokens = splitLinks(text);
     // Repo links wait here and go out together, several at once. A group
     // link lets the ones before it finish first, so the order holds.
     final pending = <(int, String, RepoRef)>[];
@@ -874,8 +1141,8 @@ class AppState extends ChangeNotifier {
               kind == HostErrorKind.unauthorized ||
               kind == HostErrorKind.badResponse ||
               (kind != null && ref.host == Host.forgejo)) {
-            failed[token] = ref.host == Host.forgejo
-                ? 'Not a Forgejo or Gitea repository (${r.error!.message}).'
+            failed[token] = ref.host == Host.forgejo && !r.error!.temporary
+                ? 'No public Forgejo or Gitea repository was found there.'
                 : r.error!.plain;
             return;
           }
@@ -910,6 +1177,7 @@ class AppState extends ChangeNotifier {
           token,
           group,
           checker,
+          from: folderId,
           onProgress: onProgress,
           stop: stop,
         );
@@ -917,6 +1185,7 @@ class AppState extends ChangeNotifier {
         duplicates.addAll(report.duplicates);
         invalid.addAll(report.invalid);
         failed.addAll(report.failed);
+        joined += report.joined;
         // Stopped part way: adding the link again brings the rest.
         if (report.untried.isNotEmpty) untried.add(token);
         continue;
@@ -939,6 +1208,7 @@ class AppState extends ChangeNotifier {
       duplicates: duplicates,
       invalid: invalid,
       failed: failed,
+      joined: joined,
       untried: untried,
     );
   }
@@ -946,13 +1216,48 @@ class AppState extends ChangeNotifier {
   static String _sentence(String s) =>
       '${s[0].toUpperCase()}${s.substring(1)}${s.endsWith('.') ? '' : '.'}';
 
+  /// An imported folder that does not know its group: it is from before links
+  /// were kept.
+  bool isUnlinked(Folder f) =>
+      f.source != FolderSource.local && f.linkedRef == null;
+
+  /// The folder a pasted [group] belongs to: the one linked to it. Without
+  /// one, a folder [isUnlinked] from the same [source] that has the group's
+  /// [name], or that the link was added [from] and holds one of its [repos].
+  Folder? _folderOf(
+    GroupRef group, {
+    required FolderSource source,
+    required String name,
+    required List<String> repos,
+    String? from,
+  }) {
+    bool holdsOne(Folder f) => repos
+        .map(parseRepoRef)
+        .nonNulls
+        .any((r) => byId(r.id)?.folderIds.contains(f.id) ?? false);
+    return _folders
+            .where((f) => parseGroupRef(f.linkedRef ?? '') == group)
+            .firstOrNull ??
+        _folders
+            .where(
+              (f) =>
+                  isUnlinked(f) &&
+                  f.source == source &&
+                  (f.name.toLowerCase() == name.toLowerCase() ||
+                      f.id == from && holdsOne(f)),
+            )
+            .firstOrNull;
+  }
+
   /// Adds a group's repositories to its folder, creating the folder the first
-  /// time. Repositories already in the library join it.
+  /// time. Repositories already in the library join it. [from] is the folder
+  /// open while its link was added.
   Future<AddReport> _addGroup(
     String token,
     GroupRef group,
     UpdateChecker checker, {
     String? intoFolder,
+    String? from,
     void Function(int done, int total)? onProgress,
     bool Function()? stop,
   }) async {
@@ -977,20 +1282,24 @@ class AppState extends ChangeNotifier {
       Host.forgejo => throw StateError('no group import for self-hosted'),
     };
     final name = listing.name ?? group.folderName;
+    if (listing.cutShort) {
+      _notice =
+          '$name is too large to import whole: only its first '
+          '${listing.links.length} repositories were read. Add any others by '
+          'their own links.';
+    }
     final folderId =
         intoFolder ??
-        _folders
-            .where(
-              (f) =>
-                  f.name.toLowerCase() == name.toLowerCase() &&
-                  f.source == source,
-            )
-            .firstOrNull
-            ?.id ??
+        _folderOf(
+          group,
+          source: source,
+          name: name,
+          repos: listing.links,
+          from: from,
+        )?.id ??
         await createFolder(name, source: source);
-    final folder = folderById(folderId)!;
-    // Another group with the same name must not take the link over.
-    if (folder.linkedRef == null) {
+    final folder = folderById(folderId);
+    if (folder != null && folder.linkedRef == null) {
       _replaceFolder(folder.copyWith(linkedRef: token));
     }
     bool takenOut(RepoRef? ref) =>
@@ -1006,7 +1315,10 @@ class AppState extends ChangeNotifier {
       final ref = parseRepoRef(link);
       final p = ref == null ? null : byId(ref.id);
       if (p != null && !p.folderIds.contains(folderId) && !takenOut(ref)) {
-        _replace(p.copyWith(folderIds: [...p.folderIds, folderId]));
+        _edit(
+          p.id,
+          (now) => now.copyWith(folderIds: [...now.folderIds, folderId]),
+        );
         joined++;
       }
     }
@@ -1035,7 +1347,7 @@ class AppState extends ChangeNotifier {
     final group = link == null ? null : parseGroupRef(link);
     if (link == null || group == null) {
       return "This folder doesn't know its group yet. Add the group's link "
-          'once to connect it.';
+          'here once to connect it.';
     }
     if (!_syncing.add(id)) return 'Already syncing.';
     notifyListeners();
@@ -1052,7 +1364,7 @@ class AppState extends ChangeNotifier {
       final skipped = report.failed.length;
       final result = count == 0
           ? 'Already up to date'
-          : '$count ${count == 1 ? 'repo' : 'repos'} added';
+          : '${plural(count, 'repo')} added';
       return skipped == 0 ? result : "$result, $skipped couldn't be added";
     } finally {
       _syncing.remove(id);
@@ -1074,7 +1386,8 @@ class AppState extends ChangeNotifier {
       await _syncApps();
       final snapshot = _projects.toList();
       var answered = 0;
-      final results = await checkerFor(_settings).checkAll(
+      final checker = checkerFor(_settings);
+      final results = await checker.checkAll(
         snapshot,
         onProgress: (position) {
           _progress = (position, snapshot.length);
@@ -1082,18 +1395,17 @@ class AppState extends ChangeNotifier {
         },
         // Shown as it comes, and kept, so quitting midway loses little.
         onResult: (r) {
-          _apply(snapshot[answered], r);
+          _apply(checker, snapshot[answered], r);
           notifyListeners();
           if (++answered % 20 == 0) unawaited(_save());
         },
+        // The app has opened since, and asks for itself.
+        stop: () => _keepsQuiet,
       );
-      _offlineAt = wasOffline(results) ? clock() : null;
-      if (!offline) {
-        final now = clock();
-        _settings = _settings.copyWith(lastCheck: now);
-        for (final p in snapshot) {
-          if (byId(p.id) != null) _askedAt[p.id] = now;
-        }
+      _noteDown(results);
+      _noAnswerAt = gotNoAnswer(results) ? clock() : null;
+      if (!noAnswer) {
+        _settings = _settings.copyWith(lastCheck: clock());
       }
       try {
         await runAutomatic();
@@ -1119,7 +1431,10 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  String _stopped(Object e) => 'The check stopped unexpectedly: $e';
+  String _stopped(Object e) {
+    debugPrint('$e');
+    return 'The check stopped unexpectedly. Check again in a moment.';
+  }
 
   Future<void> checkOne(String id) => checkSome([id]);
 
@@ -1134,14 +1449,15 @@ class AppState extends ChangeNotifier {
     if (mine.isEmpty) return;
     notifyListeners();
     try {
-      await _syncApps([for (final id in mine) ?byId(id)]);
+      await _syncApps(mine);
       final asked = [for (final id in mine) ?byId(id)];
       var answered = 0;
-      await checkerFor(_settings).checkAll(
+      final checker = checkerFor(_settings);
+      await checker.checkAll(
         asked,
         // Kept as it comes, so quitting midway loses little.
         onResult: (r) {
-          _apply(asked[answered], r);
+          _apply(checker, asked[answered], r);
           notifyListeners();
           if (++answered % 20 == 0) unawaited(_save());
         },
@@ -1174,9 +1490,12 @@ class AppState extends ChangeNotifier {
   /// Ends once the library's pending saves are on disk.
   Future<void> flush() async => store?.flush();
 
-  /// An error nothing else caught: said once, instead of vanishing.
-  void report(Object error) {
-    _notice = 'Something went wrong: $error';
+  /// An error nothing else caught: said once, instead of vanishing. The
+  /// caller logs it.
+  void report() {
+    _notice =
+        'Something went wrong. If the app misbehaves, quit it and open it '
+        'again.';
     notifyListeners();
   }
 
@@ -1185,7 +1504,10 @@ class AppState extends ChangeNotifier {
     final p = byId(id);
     final tag = p?.latestRelease?.tag;
     if (p == null || tag == null) return;
-    _replace(p.copyWith(seenVersion: tag, state: ProjectState.upToDate));
+    _edit(
+      p.id,
+      (now) => now.copyWith(seenVersion: tag, state: ProjectState.upToDate),
+    );
     _waiting.remove(p.id);
     _retract(id);
     await _changed();
@@ -1197,10 +1519,12 @@ class AppState extends ChangeNotifier {
     final pick = pickFor(p);
     final asset = pick.asset;
     final job = downloads.of(p.id);
-    // One that failed on an older release makes way for the new one.
+    // One that failed or was paused on an older release makes way for the
+    // new one.
     final free =
         job == null ||
-        (job.status == DownloadStatus.failed &&
+        ((job.status == DownloadStatus.failed ||
+                job.status == DownloadStatus.paused) &&
             job.tag != p.latestRelease?.tag);
     return p.latestRelease != null &&
         free &&
@@ -1311,8 +1635,7 @@ class AppState extends ChangeNotifier {
     final next = _missingExtra(p);
     if (release == null || next == null) return;
     final (os, asset) = next;
-    final old = p.extraFiles[os];
-    _start(p, release, asset, oldFile: old?.file, os: os);
+    _start(p.id, release, asset, os: os);
   }
 
   /// Once the main file is in, the other platforms' files follow one by one.
@@ -1321,24 +1644,47 @@ class AppState extends ChangeNotifier {
     if (p != null && !_primaryMissing(p)) _nextExtra(p);
   }
 
-  /// `<root>/<project-name>`. The first repo in the library keeps a shared
-  /// name; later ones add their owner, so their files can't overwrite it.
+  /// `<root>/<project-name>`, see [_folderName].
   String defaultFolderFor(Project p) {
     final root = _downloadRoot;
     final group = _settings.groupByFolder
         ? p.folderIds.map(folderById).nonNulls.firstOrNull
         : null;
+    return path.join(
+      group == null ? root : path.join(root, safeName(group.name)),
+      _folderName(p),
+    );
+  }
+
+  /// The first repo in the library keeps a shared name; later ones add their
+  /// owner, so their files can't overwrite it.
+  String _folderName(Project p) {
     final name = p.name.toLowerCase();
     final first = _projects.firstWhere(
       (x) => x.name.toLowerCase() == name,
       orElse: () => p,
     );
-    return path.join(
-      group == null ? root : path.join(root, safeName(group.name)),
-      safeName(
-        first.id == p.id && !p.namedByOwner ? p.name : '${p.owner}-${p.name}',
-      ),
+    return safeName(
+      first.id == p.id && !p.namedByOwner ? p.name : '${p.owner}-${p.name}',
     );
+  }
+
+  /// Takes projects out with [drop]. The next one of the same name would get
+  /// the plain folder name of the one that left, and look for its files there,
+  /// so one that has files or an [ownApp] keeps the name it had.
+  void _keepingFolderNames(void Function() drop) {
+    final before = {
+      for (final p in _projects)
+        if (p.downloadFolder.isEmpty && (hasFiles(p) || ownApp(p) != null))
+          p.id: _folderName(p),
+    };
+    drop();
+    for (final MapEntry(key: id, value: name) in before.entries) {
+      final p = byId(id);
+      if (p != null && _folderName(p) != name) {
+        _edit(id, (now) => now.copyWith(namedByOwner: true));
+      }
+    }
   }
 
   String get _downloadRoot => rootOf(_settings.downloadFolder);
@@ -1372,11 +1718,13 @@ class AppState extends ChangeNotifier {
         !path.equals(path.dirname(app), folderFor(p));
   }
 
-  /// Moves [p]'s [ownApp], and its backups, into [folderFor] and points its
+  /// Moves [id]'s [ownApp], and its backups, into [folderFor] and points its
   /// shortcuts there. False when something is already in the way, which is
   /// never overwritten. A rename only, so an app that is running and holds
   /// its files throws and stays whole.
-  Future<bool> _moveApp(Project p) async {
+  Future<bool> _moveApp(String id) async {
+    final p = byId(id);
+    if (p == null || !_appNeedsMove(p)) return true;
     final app = ownApp(p)!;
     final from = path.dirname(app);
     final to = folderFor(p);
@@ -1399,30 +1747,35 @@ class AppState extends ChangeNotifier {
         // The app moved; its backups stay behind for Clean up.
       }
     }
-    final old = p.app!;
-    final exe = old.executable;
-    final moved = exe != null && path.isWithin(app, exe)
-        ? path.join(appTo, path.relative(exe, from: app))
-        : exe;
-    void record(InstalledApp a) {
-      if (byId(p.id) case final now?) _replace(now.copyWith(app: a));
-    }
-
     // The folder has moved: track it there before anything else can fail.
-    record(old.copyWith(folder: appTo, executable: moved));
-    await removeIfEmpty(from);
-    if (moved == null) return true;
-    try {
-      record(
-        old.copyWith(
+    _edit(id, (now) {
+      final a = now.app;
+      if (a?.folder != app) return now;
+      final exe = a!.executable;
+      return now.copyWith(
+        app: a.copyWith(
           folder: appTo,
-          executable: moved,
-          shortcuts: await installs.repointShortcuts(
-            old.shortcuts,
-            p.name,
-            moved,
-          ),
+          executable: exe != null && path.isWithin(app, exe)
+              ? path.join(appTo, path.relative(exe, from: app))
+              : exe,
         ),
+      );
+    });
+    await removeIfEmpty(from);
+    final moved = byId(id)?.app;
+    final exe = moved?.executable;
+    if (moved == null || exe == null) return true;
+    try {
+      final shortcuts = await installs.repointShortcuts(
+        moved.shortcuts,
+        p.name,
+        exe,
+      );
+      _edit(
+        id,
+        (now) => identical(now.app, moved)
+            ? now.copyWith(app: moved.copyWith(shortcuts: shortcuts))
+            : now,
       );
     } on Object {
       // A shortcut still points at the old place; the app itself is fine.
@@ -1432,8 +1785,8 @@ class AppState extends ChangeNotifier {
 
   /// Has saved files outside [folderFor].
   bool _needsMove(Project p) {
-    final from = p.downloadedFile ?? p.extraFiles.values.firstOrNull?.file;
-    return from != null && !path.equals(path.dirname(from), folderFor(p));
+    final folder = folderFor(p);
+    return _filesOf(p).any((f) => !path.equals(path.dirname(f), folder));
   }
 
   /// Moves each [misplaced] project's files and [ownApp] into [folderFor],
@@ -1443,17 +1796,24 @@ class AppState extends ChangeNotifier {
   Future<({int held, int blocked})> moveDownloads() async {
     var held = 0;
     var blocked = 0;
+    final moving = misplaced;
+    final groups = {
+      for (final f in _folders) path.join(_downloadRoot, safeName(f.name)),
+      // One since renamed or deleted, by what it still holds.
+      for (final p in moving)
+        for (final held in [..._filesOf(p), ?ownApp(p)])
+          path.dirname(path.dirname(held)),
+    }.where((dir) => path.isWithin(_downloadRoot, dir)).toList();
     try {
-      for (final p in misplaced) {
-        var failed = false;
-        if (_needsMove(p)) failed = !await _moveFiles(p);
-        final now = byId(p.id);
+      for (final id in [for (final p in moving) p.id]) {
+        var failed = !await _moveFiles(id);
+        final now = byId(id);
         if (now != null && _appNeedsMove(now)) {
           try {
             // Only Windows refuses to rename a running app's folder.
-            if (await installs.isRunningFrom(ownApp(now)!)) {
+            if (await _mayBeRunning(ownApp(now)!)) {
               failed = true;
-            } else if (!await _moveApp(now)) {
+            } else if (!await _moveApp(id)) {
               blocked++;
             }
           } on FileSystemException {
@@ -1462,8 +1822,8 @@ class AppState extends ChangeNotifier {
         }
         if (failed) held++;
       }
-      for (final f in _folders) {
-        await removeIfEmpty(path.join(_downloadRoot, safeName(f.name)));
+      for (final dir in groups) {
+        await removeIfEmpty(dir);
       }
     } finally {
       await _changed();
@@ -1471,38 +1831,56 @@ class AppState extends ChangeNotifier {
     return (held: held, blocked: blocked);
   }
 
-  /// Moves [p]'s saved files into [folderFor]. False if one was held.
-  Future<bool> _moveFiles(Project p) async {
-    final to = folderFor(p);
-    final from = path.dirname(
-      p.downloadedFile ?? p.extraFiles.values.first.file,
-    );
-    String? main = p.downloadedFile;
-    final extras = {...p.extraFiles};
-    var ok = true;
+  /// Whether a program runs from [folder], or that can't be told: either way
+  /// its files are left alone.
+  Future<bool> _mayBeRunning(String folder) async {
     try {
-      if (main != null) main = await moveInto(main, to);
-      for (final MapEntry(:key, :value) in p.extraFiles.entries) {
-        extras[key] = ExtraFile(await moveInto(value.file, to), value.tag);
+      return await installs.isRunningFrom(folder) ?? true;
+    } on ProcessException {
+      return true;
+    } on InstallFailure {
+      return true;
+    }
+  }
+
+  /// Moves [id]'s saved files into [folderFor]. False if one was held.
+  Future<bool> _moveFiles(String id) async {
+    final p = byId(id);
+    if (p == null || !_needsMove(p)) return true;
+    final to = folderFor(p);
+    final files = _filesOf(p);
+    try {
+      for (final f in files) {
+        _pointTo(id, from: f, to: await moveInto(f, to));
       }
-      await removeIfEmpty(from);
+      for (final dir in {...files.map(path.dirname)}) {
+        await removeIfEmpty(dir);
+      }
+      return true;
     } on FileSystemException {
-      ok = false;
+      return false;
     }
-    // Whatever moved before a failure is recorded where it now is.
-    final now = byId(p.id);
-    if (now != null) {
-      _replace(
-        now.copyWith(
-          downloadedFile: main,
-          checkedFile: now.checkedFile == p.downloadedFile
-              ? main
-              : now.checkedFile,
-          extraFiles: extras,
-        ),
-      );
-    }
-    return ok;
+  }
+
+  /// Follows one of [id]'s files to its new place. Right after each move, so a
+  /// download that ends meanwhile finds the file it takes over from.
+  void _pointTo(String id, {required String from, required String to}) {
+    String follow(String file) => file == from ? to : file;
+    _edit(
+      id,
+      (now) => now.copyWith(
+        downloadedFile: now.downloadedFile == from ? to : null,
+        checkedFile: now.checkedFile == from ? to : null,
+        extraFiles: {
+          for (final MapEntry(:key, :value) in now.extraFiles.entries)
+            key: ExtraFile(follow(value.file), value.tag),
+        },
+        oldFiles: [
+          for (final f in now.oldFiles)
+            OldFile(follow(f.file), f.tag, os: f.os),
+        ],
+      ),
+    );
   }
 
   /// Where [p]'s files are now, which is not [folderFor] once that has moved.
@@ -1520,18 +1898,15 @@ class AppState extends ChangeNotifier {
   void download(Project p, Release release, Asset asset) {
     _installAfter.remove(p.id);
     _announced.remove(p.id);
-    _start(p, release, asset, oldFile: p.downloadedFile);
+    _start(p.id, release, asset);
   }
 
-  /// Fetches [asset] into [p]'s folder, in place of the file it had for
-  /// [os]: the main platform when null.
-  void _start(
-    Project p,
-    Release release,
-    Asset asset, {
-    String? oldFile,
-    String? os,
-  }) {
+  /// Fetches [asset] into [id]'s folder, in place of the file it has for
+  /// [os]: the main platform when null. By id, because a screen may have
+  /// waited on a question since it read the project.
+  void _start(String id, Release release, Asset asset, {String? os}) {
+    final p = byId(id);
+    if (p == null) return;
     // A failed install was about the main file, which this one replaces.
     if (os == null && installFailed(p.id) != null) installs.dismiss(p.id);
     downloads.start(
@@ -1539,7 +1914,7 @@ class AppState extends ChangeNotifier {
       tag: release.tag,
       asset: asset,
       file: path.join(folderFor(p), safeName(asset.fileName)),
-      previousFile: oldFile,
+      previousFile: os == null ? p.downloadedFile : p.extraFiles[os]?.file,
       platform: os,
       publishedAt: release.publishedAt,
     );
@@ -1548,10 +1923,10 @@ class AppState extends ChangeNotifier {
   /// Update on a linked app: [installReady] fires once the file is in.
   void downloadThenInstall(Project p, Release release, Asset asset) {
     download(p, release, asset);
-    _installAfter.add(p.id);
+    if (byId(p.id) != null) _installAfter.add(p.id);
   }
 
-  /// Projects that need the user now: their install sheet, or a file choice
+  /// Projects that need the user now: their install dialog, or a file choice
   /// when [needsFileChoice]. The shell opens them one after another.
   Stream<String> get installReady => _installReady.stream;
 
@@ -1620,17 +1995,27 @@ class AppState extends ChangeNotifier {
   bool needsFileChoice(Project p) =>
       pickFor(p).asset == null && choicesFor(p).candidates.isNotEmpty;
 
-  /// Saves the user's answer for later releases, then carries on.
-  Future<void> rememberFile(Project p, Release release, Asset asset) async {
+  /// Saves the file picked by hand for later releases, then fetches it.
+  /// [thenInstall] is what the button said; null for a question the app asked.
+  Future<void> rememberFile(
+    Project p,
+    Release release,
+    Asset asset, {
+    bool? thenInstall,
+  }) async {
     _asked.remove(p.id);
-    final thenInstall = _installAfter.contains(p.id);
-    await _update(
-      p.id,
-      (x) => x.copyWith(assetPattern: filePattern(asset.fileName, release.tag)),
-    );
+    final install = thenInstall ?? _installAfter.contains(p.id);
+    final pattern = filePattern(asset.fileName, release.tag);
+    // Saved, another OS's file would match none of the main OS's.
+    final fits = pickAsset(
+      release.assets,
+      targetFor(_primaryOs(p)),
+      pattern: pattern,
+    ).candidates.contains(asset);
+    if (fits) await _update(p.id, (x) => x.copyWith(assetPattern: pattern));
     final fresh = byId(p.id);
     if (fresh == null) return;
-    (thenInstall ? downloadThenInstall : download)(fresh, release, asset);
+    (install ? downloadThenInstall : download)(fresh, release, asset);
   }
 
   /// Asks about [id] once per run, even if it stays unanswered.
@@ -1661,56 +2046,70 @@ class AppState extends ChangeNotifier {
 
   Future<void> _automaticPass() async {
     await checkDownloads();
-    // A pause holds automatic downloads and installs too, not just checks.
-    if (paused) return;
-    for (final p in _projects.toList()) {
-      if (!p.autoDownload) continue;
+    for (final id in [for (final p in _projects) p.id]) {
+      // A pause holds automatic downloads and installs too, not just checks,
+      // also when it starts during the pass.
+      if (paused) return;
+      final p = byId(id);
+      if (p == null || !p.autoDownload) continue;
       final release = p.latestRelease;
       final wanted =
           release != null &&
           p.state == ProjectState.updateAvailable &&
-          p.isNewer(release.tag, p.downloadedTag);
+          p.isNewer(release.tag, p.downloadedTag) &&
+          !_turnedDown(p, release.tag);
       if (!wanted) {
-        if (!background && p.autoInstall && readyToInstall(p)) {
-          await _autoInstall(p);
-        }
+        if (background) continue;
+        if (p.autoInstall && readyToInstall(p)) await _autoInstall(id);
         // A file that failed waits for Retry instead of being asked for
         // again after every check.
-        if (!background &&
-            release != null &&
-            downloads.of(p.id) == null &&
-            !_primaryMissing(p)) {
-          _nextExtra(p);
-        }
+        if (!paused && downloads.of(id) == null) _chainExtras(id);
       } else if (pickFor(p).asset == null && !needsFileChoice(p)) {
         // Offered only so it could be fetched, and it can't be: not news.
         if (p.app == null && !p.isNewer(release.tag, p.seenVersion)) {
-          _replace(p.copyWith(state: ProjectState.upToDate));
+          _edit(id, (now) => now.copyWith(state: ProjectState.upToDate));
         }
       } else if (background) {
         // A download would be cut off with the task, and no one is there to
         // ask. These wait for the app to open.
         continue;
       } else if (needsFileChoice(p)) {
-        _ask(p.id);
+        _ask(id);
       } else {
         _fetch(p);
       }
     }
   }
 
-  /// Installs [p] with no one watching. Anything that needs a person leaves
+  /// Whether [p]'s file may install with no one watching.
+  bool _mayAutoInstall(Project p) =>
+      !paused &&
+      _settings.autoInstall &&
+      p.autoInstall &&
+      canAutoInstall(p) &&
+      canInstall(p) &&
+      !_turnedDown(p, p.downloadedTag) &&
+      installFailed(p.id) == null;
+
+  /// The user went back from a newer version, so [tag], that one or one from
+  /// before it, is only fetched and installed when they say so. A later
+  /// release is news.
+  bool _turnedDown(Project p, String? tag) {
+    final left = p.app?.kept?.version;
+    return left != null &&
+        (tag == left ||
+            p.isNewer(left, p.installedVersion) && !p.isNewer(tag, left));
+  }
+
+  /// Installs [id] with no one watching. Anything that needs a person leaves
   /// it Ready to install, and the next check tries again.
-  Future<void> _autoInstall(Project p) async {
-    if (!_settings.autoInstall ||
-        !canAutoInstall(p) ||
-        installFailed(p.id) != null) {
-      return;
-    }
+  Future<void> _autoInstall(String id) async {
+    final p = byId(id);
+    if (p == null || !_mayAutoInstall(p)) return;
     final Inspection inspection;
     try {
       inspection = await installs.inspect(p.downloadedFile!);
-      // Switched off in Settings: waits for Install, with no sheet either. A
+      // Switched off in Settings: waits for Install, with no dialog either. A
       // bare .exe tells nothing about itself, so the installed app's kind
       // decides.
       final method = AutoMethod.of(
@@ -1723,27 +2122,33 @@ class AppState extends ChangeNotifier {
       return;
     }
     final app = p.app;
-    if (app == null) return _firstAutoInstall(p, inspection);
-    final folder = app.folder;
-    if (folder != null &&
-        folder.isNotEmpty &&
-        await installs.isRunningFrom(folder)) {
+    final folder = app?.folder;
+    if (folder != null && folder.isNotEmpty && await _mayBeRunning(folder)) {
       return;
     }
-    final executable = app.executable == null || folder == null
-        ? null
-        : path
-              .relative(app.executable!, from: folder)
-              .replaceAll(path.separator, '/');
+    // Looking took a while: what it found must still be about this file and
+    // this app, and still wanted.
+    final now = byId(id);
+    if (now == null ||
+        now.downloadedFile != p.downloadedFile ||
+        // A newer download can take the same path.
+        now.downloadedTag != p.downloadedTag ||
+        now.downloadedSha256 != p.downloadedSha256 ||
+        !identical(now.app, app) ||
+        !_mayAutoInstall(now)) {
+      return;
+    }
+    if (app == null) return _firstAutoInstall(now, inspection);
+    final executable = programOf(app);
     final names = inspection.executables;
     final renamed = renamedAppImage(names, executable);
     final sameBuild =
         (inspection.kind == null || inspection.kind == app.kind) &&
         (names.isEmpty || names.contains(executable) || renamed);
-    if (!sameBuild) return _ask(p.id);
+    if (!sameBuild) return _ask(id);
     if (app.kind == AppKind.installer && !inspection.canRunSilently) return;
     install(
-      p,
+      now,
       kind: app.kind,
       type: inspection.type,
       executable: renamed ? names.single : executable,
@@ -1754,9 +2159,9 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  /// Installs with no sheet when the file answers every question: a silent
+  /// Installs with no dialog when the file answers every question: a silent
   /// installer, or a portable app with at most one program in it. Otherwise
-  /// the sheet opens, and its answers are kept for later runs.
+  /// the dialog opens, and its answers are kept for later runs.
   void _firstAutoInstall(Project p, Inspection inspection) {
     final kind = inspection.kind;
     final names = inspection.executables;
@@ -1771,9 +2176,7 @@ class AppState extends ChangeNotifier {
       p,
       kind: kind!,
       type: inspection.type,
-      executable: portable
-          ? names.singleOrNull ?? path.basename(p.downloadedFile!)
-          : null,
+      executable: names.singleOrNull,
       desktop: _settings.desktopShortcut,
       silent: !portable,
       watched: false,
@@ -1835,11 +2238,15 @@ class AppState extends ChangeNotifier {
     ),
   );
 
-  void _installed(InstallRequest r, InstalledApp app) {
+  Future<void> _installed(InstallRequest r, InstalledApp app) async {
+    // Removed meanwhile: nothing here is about it any more.
+    if (byId(r.projectId) == null) return;
     // An installer's file stays for a repair or reinstall. An APK has no such
     // use once Android has taken it.
+    // It would also be gone from the releases a project keeps.
     final delete =
         _settings.deleteAfterInstall &&
+        oldReleasesFor(byId(r.projectId)!) == OldReleases.delete &&
         (r.kind == AppKind.portable || r.type == InstallerType.apk);
     _missing.remove(r.projectId);
     _asked.remove(r.projectId);
@@ -1852,26 +2259,140 @@ class AppState extends ChangeNotifier {
         update: r.previous != null,
       ),
     );
-    unawaited(() async {
-      if (delete) {
-        try {
-          await File(r.file).delete();
-        } on FileSystemException {
-          // In use or already gone. The app itself is in place.
-        }
+    if (delete) {
+      try {
+        await File(r.file).delete();
+      } on FileSystemException {
+        // In use or already gone. The app itself is in place.
       }
-      await _update(r.projectId, (p) {
-        final next = p.copyWith(
-          app: app,
-          seenVersion: r.tag,
-          state: p.latestRelease?.tag == r.tag ? ProjectState.installed : null,
-          forgetDownload: delete,
-        );
-        // An installer that needed a window can't repeat on its own.
-        return canAutoInstall(next) ? next : next.copyWith(autoInstall: false);
-      });
-    }());
+    }
+    await _update(r.projectId, (p) {
+      final next = p.copyWith(
+        app: app,
+        seenVersion: r.tag,
+        state: p.latestRelease?.tag == r.tag ? ProjectState.installed : null,
+        forgetDownload: delete && p.downloadedFile == r.file,
+      );
+      // An installer that needed a window can't repeat on its own.
+      return canAutoInstall(next) ? next : next.copyWith(autoInstall: false);
+    });
   }
+
+  /// Puts back every unpacked app whose swap was cut short, as by a crash. For
+  /// the start.
+  Future<void> mendApps() async {
+    for (final p in _projects.toList()) {
+      final app = p.app;
+      if (app?.folder != null) await installs.present(p.id, p.name, app!);
+    }
+  }
+
+  /// Whether installing [p]'s file puts back the copy kept of that version.
+  Future<bool> putsBack(Project p) async =>
+      await installs.keptFor(
+        p.downloadedTag ?? '',
+        installFolderFor(p),
+        p.app,
+      ) !=
+      null;
+
+  /// The version [restore] can put back for [p], or null.
+  Future<KeptVersion?> backupOf(Project p) async => switch (p.app) {
+    null => null,
+    final app => await installs.backupOf(app),
+  };
+
+  /// Puts [to] back, which [backupOf] found; [released] is when it came out,
+  /// where known. Returns what to say besides that it worked. What goes wrong
+  /// is an [InstallFailure].
+  Future<String?> restore(
+    String id,
+    KeptVersion to, {
+    DateTime? released,
+  }) async {
+    final p = byId(id);
+    final app = p?.app;
+    if (p == null || app == null) return null;
+    final done = await installs.restore(
+      projectId: p.id,
+      projectName: p.name,
+      app: app,
+      to: to,
+      record: (restored) {
+        _missing.remove(p.id);
+        _retract(p.id);
+        return _update(p.id, (now) {
+          final next = now.copyWith(
+            app: restored,
+            // With no date, no later release would count as newer. All that is
+            // sure then is that it came before the version left.
+            releaseDates: {
+              to.version:
+                  released ??
+                  (now.dateOf(app.version) ?? clock()).subtract(
+                    const Duration(seconds: 1),
+                  ),
+              ...now.releaseDates,
+            },
+            // The user has just turned that one down: it is offered, not
+            // announced.
+            notifiedTag: now.latestRelease?.tag == app.version
+                ? app.version
+                : null,
+          );
+          return next.copyWith(state: _stateAfterRestore(next));
+        });
+      },
+    );
+    return done.warning;
+  }
+
+  /// What a check would say now that the installed version changed. States
+  /// that aren't about versions stay.
+  ProjectState _stateAfterRestore(Project p) {
+    final latest = p.latestRelease;
+    if (latest == null ||
+        !const {
+          ProjectState.updateAvailable,
+          ProjectState.maturing,
+          ProjectState.archived,
+          ProjectState.upToDate,
+          ProjectState.installed,
+        }.contains(p.state)) {
+      return p.state;
+    }
+    if (p.isNewer(latest.tag, p.installedVersion)) {
+      final left = maturesIn(latest, now: clock(), window: _settings.window);
+      return left > Duration.zero
+          ? ProjectState.maturing
+          : ProjectState.updateAvailable;
+    }
+    return p.isArchived ? ProjectState.archived : ProjectState.installed;
+  }
+
+  /// The answer to which program [id] is: links [chosen], one of its app's
+  /// candidates, or nothing when null. Either way the question is settled, and
+  /// after nothing the candidates stay, to pick one after all.
+  Future<void> linkProgram(String id, InstalledProgram? chosen) => _update(id, (
+    now,
+  ) {
+    final app = now.app;
+    if (app == null || (chosen != null && !app.candidates.contains(chosen))) {
+      return now;
+    }
+    return now.copyWith(
+      app: chosen == null
+          ? app.copyWith(unlinked: true)
+          : app.copyWith(
+              systemName: chosen.name,
+              systemVersion: chosen.version,
+              folder: chosen.folder,
+              executable: chosen.executable,
+              candidates: const [],
+              unlinked: false,
+            ),
+    );
+  });
 
   /// Checks, right away, each auto-download project missing a file of its
   /// latest release. Runs at launch, so nothing waits for the next round.
@@ -1888,16 +2409,33 @@ class AppState extends ChangeNotifier {
   /// fetches it again.
   Future<void> _syncFiles() async {
     for (final p in _projects.toList()) {
-      final main = p.downloadedFile;
-      final gone = main != null && !await File(main).exists();
-      final extras = {
-        for (final e in p.extraFiles.entries)
-          if (await File(e.value.file).exists()) e.key: e.value,
-      };
-      if (gone || extras.length != p.extraFiles.length) {
-        _replace(p.copyWith(forgetDownload: gone, extraFiles: extras));
-      }
-      if (gone && installFailed(p.id) != null) installs.dismiss(p.id);
+      final missing = [
+        for (final f in _filesOf(p))
+          if (!await File(f).exists()) f,
+      ];
+      if (missing.isEmpty) continue;
+      // Looked at once more with nothing in between: a download may have put
+      // a new file in the same place since.
+      bool gone(String? f) => missing.contains(f) && !File(f!).existsSync();
+      final main = gone(byId(p.id)?.downloadedFile);
+      _edit(
+        p.id,
+        (now) => now.copyWith(
+          forgetDownload: main,
+          extraFiles: {
+            for (final MapEntry(:key, :value) in now.extraFiles.entries)
+              if (!gone(value.file)) key: value,
+          },
+          oldFiles: [
+            for (final f in now.oldFiles)
+              // One on a drive that isn't there now comes back with it.
+              if (!gone(f.file) ||
+                  !Directory(path.rootPrefix(f.file)).existsSync())
+                f,
+          ],
+        ),
+      );
+      if (main && installFailed(p.id) != null) installs.dismiss(p.id);
     }
   }
 
@@ -1905,47 +2443,75 @@ class AppState extends ChangeNotifier {
   /// check compares them with the host.
   /// Only [checked] projects' apps are looked up, so a check of an unlinked
   /// project never waits for the system's program list.
-  Future<void> _syncApps([List<Project>? checked]) async {
+  Future<void> _syncApps([List<String>? checked]) async {
     await _syncFiles();
-    final linked = (checked ?? _projects)
-        .map((p) => byId(p.id))
-        .nonNulls
-        .where((p) => p.app != null)
-        .toList();
-    final programs = linked.any((p) => p.app!.systemName != null)
+    final apps = {
+      for (final p in checked == null ? _projects : _known(checked))
+        p.id: ?p.app,
+    };
+    final programs =
+        apps.values.any((a) => a.systemName != null || a.candidates.isNotEmpty)
         ? await installs.listPrograms()
         : const <InstalledProgram>[];
-    for (final p in linked) {
-      final app = p.app!;
+    for (final MapEntry(key: id, value: app) in apps.entries) {
       final name = app.systemName;
       final folder = app.folder;
-      bool missing;
-      if (name != null) {
-        // An empty list means this OS can't say, not that everything left.
-        if (programs.isEmpty) continue;
-        final program =
-            programs.where((x) => x.name == name).firstOrNull ??
-            renamed(app, programs);
-        missing = program == null;
-        if (program != null) {
-          final now = reconcile(app, program);
-          // Updated outside this app: what it has now came out by today.
-          // A release published between that update and today is
-          // never offered; the system's version string says nothing about time.
-          _replace(
-            p.copyWith(
-              app: now,
-              releaseDates: now.version == app.version
-                  ? null
-                  : {now.version: clock(), ...p.releaseDates},
-            ),
-          );
-        }
-      } else {
-        missing = folder != null && !await Directory(folder).exists();
-      }
-      missing ? _missing.add(p.id) : _missing.remove(p.id);
+      // An empty list means this OS can't say, not that everything left.
+      if (name != null && programs.isEmpty) continue;
+      final program = entryOf(app, programs);
+      final missing = name != null
+          ? program == null
+          : folder != null &&
+                !await installs.present(id, byId(id)?.name ?? '', app);
+      // Installed or moved meanwhile: the answers are about the app before.
+      if (!identical(byId(id)?.app, app)) continue;
+      missing ? _missing.add(id) : _missing.remove(id);
+      if (program != null) _reconcile(id, app, program);
+      if (programs.isNotEmpty) _dropGoneCandidates(id, app, programs);
     }
+  }
+
+  /// There is nothing to ask about a program that is no longer installed.
+  void _dropGoneCandidates(
+    String id,
+    InstalledApp app,
+    List<InstalledProgram> programs,
+  ) {
+    if (app.candidates.every((c) => stillListed(c, programs))) return;
+    _edit(
+      id,
+      (now) => now.copyWith(
+        app: now.app?.copyWith(
+          candidates: [
+            for (final c in now.app!.candidates)
+              if (stillListed(c, programs)) c,
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Takes over what the system says about [id]'s [app], if it is news.
+  void _reconcile(String id, InstalledApp app, InstalledProgram program) {
+    final found = reconcile(app, program);
+    final updated = found.version != app.version;
+    if (!updated &&
+        found.systemName == app.systemName &&
+        found.systemVersion == app.systemVersion) {
+      return;
+    }
+    // Updated outside this app: what it has now came out by today.
+    // A release published between that update and today is
+    // never offered; the system's version string says nothing about time.
+    _edit(
+      id,
+      (now) => now.copyWith(
+        app: found,
+        releaseDates: updated
+            ? {found.version: clock(), ...now.releaseDates}
+            : null,
+      ),
+    );
   }
 
   /// Having the latest release counts as being told about it. Another
@@ -1953,15 +2519,104 @@ class AppState extends ChangeNotifier {
   void _downloaded(Download d) {
     final os = d.platform;
     if (os == null) return _downloadedMain(d);
+    var outdated = const <OldFile>[];
     unawaited(
-      _update(
-        d.projectId,
-        (p) => p.copyWith(
+      _update(d.projectId, (p) {
+        final (old, out) = _oldAfter(p, d);
+        outdated = out;
+        return p.copyWith(
           extraFiles: {...p.extraFiles, os: ExtraFile(d.savedFile, d.tag)},
+          oldFiles: old,
           releaseDates: _datedBy(p, d),
-        ),
-      ).then((_) => _chainExtras(d.projectId)),
+        );
+      }).then((_) async {
+        await _deleteOld(outdated);
+        _chainExtras(d.projectId);
+      }),
     );
+  }
+
+  /// What happens to [p]'s older releases. Android keeps none: its files are
+  /// where the user can't get to them.
+  OldReleases oldReleasesFor(Project p) =>
+      isAndroid ? OldReleases.delete : p.oldReleases ?? _settings.oldReleases;
+
+  /// Null goes back to the global setting. Files already kept stay until
+  /// Clean up, or for good when the choice still covers them.
+  Future<void> setOldReleases(String id, OldReleases? choice) => _update(
+    id,
+    (p) =>
+        p.copyWith(oldReleases: choice, useDefaultOldReleases: choice == null),
+  );
+
+  /// The old files [p]'s choice keeps. The rest are ones it no longer covers.
+  List<OldFile> _keptOld(Project? p) {
+    if (p == null) return const [];
+    switch (oldReleasesFor(p)) {
+      case OldReleases.delete:
+        return const [];
+      case OldReleases.keepAll:
+        return p.oldFiles;
+      case OldReleases.keepLast:
+        final seen = <String?>{};
+        return [
+          for (final f in p.oldFiles)
+            if (seen.add(f.os)) f,
+        ];
+    }
+  }
+
+  /// Only a file the open library has for this very slot may go, as another
+  /// library's choice isn't known. The same release fetched again takes the
+  /// place of its own file whatever the choice.
+  bool _keepsPrevious(Download d) {
+    final p = byId(d.projectId);
+    final last = p == null ? null : _fileFor(p, d.platform);
+    final previous = d.previousFile;
+    if (last == null || previous == null || !path.equals(last.file, previous)) {
+      return true;
+    }
+    return oldReleasesFor(p!) != OldReleases.delete && last.tag != d.tag;
+  }
+
+  /// The file [p] has for [os]: the main one when null.
+  ExtraFile? _fileFor(Project p, String? os) => switch (p) {
+    _ when os != null => p.extraFiles[os],
+    Project(:final downloadedFile?, :final downloadedTag?) => ExtraFile(
+      downloadedFile,
+      downloadedTag,
+    ),
+    _ => null,
+  };
+
+  /// [p]'s old files once [d] is in, the one it took over from first when that
+  /// is still there, and those that pushes out.
+  (List<OldFile>, List<OldFile>) _oldAfter(Project p, Download d) {
+    bool isNew(String file) => path.equals(file, d.savedFile);
+    final last = _fileFor(p, d.platform);
+    final all = [
+      if (last != null && !isNew(last.file) && File(last.file).existsSync())
+        OldFile(last.file, last.tag, os: d.platform),
+      for (final f in p.oldFiles)
+        if (!isNew(f.file)) f,
+    ];
+    // What an earlier choice left behind waits for Clean up.
+    final still = _keptOld(p.copyWith(oldFiles: all));
+    final out = [
+      for (final f in _keptOld(p))
+        if (all.contains(f) && !still.contains(f)) f,
+    ];
+    return ([...all.where((f) => !out.contains(f))], out);
+  }
+
+  /// Deletes [files] no project has any more. One a program holds open stays
+  /// for Clean up.
+  Future<void> _deleteOld(List<OldFile> files) {
+    final tracked = _trackedFiles;
+    return deleteDownloads([
+      for (final f in files)
+        if (!tracked.any((t) => path.equals(t, f.file))) f.file,
+    ]);
   }
 
   /// [p]'s release dates with [d]'s, so an old release from the full list
@@ -1971,44 +2626,51 @@ class AppState extends ChangeNotifier {
     d.tag: ?d.publishedAt,
   };
 
-  void _downloadedMain(Download d) => unawaited(
-    _update(d.projectId, (p) {
-      final latest = p.latestRelease?.tag == d.tag;
-      return p.copyWith(
-        downloadedFile: d.savedFile,
-        downloadedTag: d.tag,
-        releaseDates: _datedBy(p, d),
-        // Empty, not null: null would keep the previous file's hash.
-        downloadedSha256: d.asset.sha256 ?? '',
-        seenVersion: latest ? d.tag : null,
-        notifiedTag: latest ? d.tag : null,
-        state:
-            latest && p.app == null && p.state == ProjectState.updateAvailable
-            ? ProjectState.upToDate
-            : null,
-      );
-    }).then((_) async {
-      await _checkRunnable(d.projectId);
-      final p = byId(d.projectId);
-      if (_announced.remove(d.projectId) && p != null) {
-        _queue(
-          downloadedNote(
-            p,
-            d.tag,
-            sizeBytes: d.asset.sizeBytes,
-            folder: path.dirname(d.savedFile),
-            canInstall: canInstall(p),
-          ),
+  void _downloadedMain(Download d) {
+    var outdated = const <OldFile>[];
+    unawaited(
+      _update(d.projectId, (p) {
+        final (old, out) = _oldAfter(p, d);
+        outdated = out;
+        final latest = p.latestRelease?.tag == d.tag;
+        return p.copyWith(
+          downloadedFile: d.savedFile,
+          downloadedTag: d.tag,
+          oldFiles: old,
+          releaseDates: _datedBy(p, d),
+          // Empty, not null: null would keep the previous file's hash.
+          downloadedSha256: d.asset.sha256 ?? '',
+          seenVersion: latest ? d.tag : null,
+          notifiedTag: latest ? d.tag : null,
+          state:
+              latest && p.app == null && p.state == ProjectState.updateAvailable
+              ? ProjectState.upToDate
+              : null,
         );
-      }
-      if (_installAfter.remove(d.projectId)) {
-        if (p != null && canInstall(p)) _installReady.add(d.projectId);
-      } else if (p != null && p.autoInstall) {
-        await _autoInstall(p);
-      }
-      _chainExtras(d.projectId);
-    }),
-  );
+      }).then((_) async {
+        await _deleteOld(outdated);
+        await _checkRunnable(d.projectId);
+        final p = byId(d.projectId);
+        if (_announced.remove(d.projectId) && p != null) {
+          _queue(
+            downloadedNote(
+              p,
+              d.tag,
+              sizeBytes: d.asset.sizeBytes,
+              folder: path.dirname(d.savedFile),
+              canInstall: canInstall(p),
+            ),
+          );
+        }
+        if (_installAfter.remove(d.projectId)) {
+          if (p != null && canInstall(p)) _installReady.add(d.projectId);
+        } else if (p != null && p.autoInstall) {
+          await _autoInstall(d.projectId);
+        }
+        _chainExtras(d.projectId);
+      }),
+    );
+  }
 
   /// With [deleteDropped], the files no longer tracked go to the bin; returns
   /// those that couldn't.
@@ -2018,9 +2680,9 @@ class AppState extends ChangeNotifier {
   }) async {
     final dropped = deleteDropped ? droppedByDefault(platforms) : <String>[];
     final from = {for (final p in _projects) p.id: _primaryOs(p)};
-    await updateSettings(_settings.copyWith(platforms: platforms));
-    for (final p in _projects.where((p) => p.platforms == null).toList()) {
-      _replace(_regrouped(p, from[p.id]!));
+    _applySettings(_settings.copyWith(platforms: platforms));
+    for (final MapEntry(key: id, value: os) in from.entries) {
+      _edit(id, (p) => p.platforms == null ? _regrouped(p, os) : p);
     }
     await _changed();
     return _recycleUntracked(dropped);
@@ -2091,7 +2753,18 @@ class AppState extends ChangeNotifier {
     final main = files.remove(to);
     final chosen = platformsFor(p);
     files.removeWhere((os, _) => !chosen.contains(os));
-    var rest = p.copyWith(forgetDownload: true, extraFiles: files);
+    var rest = p.copyWith(
+      forgetDownload: true,
+      extraFiles: files,
+      oldFiles: [
+        for (final f in p.oldFiles)
+          OldFile(
+            f.file,
+            f.tag,
+            os: (f.os ?? from) == to ? null : f.os ?? from,
+          ),
+      ],
+    );
     // Only other platforms left: nothing to install here.
     if (!installsHere(rest)) rest = rest.copyWith(autoInstall: false);
     if (main == null) return rest;
@@ -2134,7 +2807,7 @@ class AppState extends ChangeNotifier {
   ) async {
     if (before.isEmpty) return;
     for (final p in before) {
-      _replace(change(byId(p.id)!));
+      _edit(p.id, change);
     }
     await _changed();
     final started = [
@@ -2232,9 +2905,19 @@ class AppState extends ChangeNotifier {
     _replaceFolder(folder.copyWith(removed: [...others, if (on) key]));
   }
 
+  /// Whether an install of [p] is under way or waits its turn. It can't be
+  /// stopped.
+  bool isInstalling(Project p) => switch (installs.of(p.id)?.status) {
+    InstallStatus.queued ||
+    InstallStatus.running ||
+    InstallStatus.waiting => true,
+    _ => false,
+  };
+
   /// Takes [id] out of the library. With [deleteFiles], its downloads go
   /// too. With [deleteApp], its [ownApp], backups and shortcuts go to the
-  /// bin; returns what couldn't, like an app still running.
+  /// bin; returns what couldn't, like an app still running. An install that
+  /// [isInstalling] goes on after this, so both stay.
   Future<List<String>> remove(
     String id, {
     bool deleteFiles = false,
@@ -2242,51 +2925,23 @@ class AppState extends ChangeNotifier {
   }) async {
     final p = byId(id);
     if (p == null) return const [];
+    if (isInstalling(p)) deleteFiles = deleteApp = false;
     for (final folderId in p.folderIds) {
       _markRemoved(p.id, folderId, on: true);
     }
-    // Only in the app's own folder for it, and one no other project uses: a
-    // chosen folder may hold other people's half-finished files.
     final own = folderFor(p);
-    final inUse = _projects.any(
-      (o) => o.id != p.id && path.equals(folderFor(o), own),
-    );
-    final parts = [
-      if (p.downloadFolder.isEmpty && !inUse)
-        for (final a in p.latestRelease?.assets ?? const <Asset>[])
-          File(path.join(own, '${safeName(a.fileName)}.part')),
-    ];
-    // The first project of a name has the plain folder. Whoever takes its
-    // place would start looking there, so they keep the folder they have.
-    final before = {
-      for (final o in _projects)
-        if (o.id != p.id && o.downloadFolder.isEmpty) o.id: folderFor(o),
-    };
-    _drop(p.id, keepApp: !deleteApp);
-    for (final MapEntry(:key, value: folder) in before.entries) {
-      final o = byId(key)!;
-      if (folderFor(o) != folder && hasFiles(o)) {
-        _replace(o.copyWith(namedByOwner: true));
-      }
-    }
+    _keepingFolderNames(() => _drop(p.id, keepApp: !deleteApp));
     await _changed();
-    for (final part in parts) {
-      // Not awaited file calls: removing several in a row must not wait on
-      // the disk between them.
-      try {
-        if (part.existsSync()) part.deleteSync();
-      } on FileSystemException {
-        // In use: the cancelled download removes it.
-      }
-    }
+    final cleared = downloads.clearOrphans(own);
     if (deleteFiles) {
+      await cleared;
       // Only the app's own default folder may go, and only once empty. A
       // file another project tracks too stays.
       final tracked = _trackedFiles;
       await deleteDownloads(
         _filesOf(p).where((f) => !tracked.any((t) => path.equals(t, f))),
         emptied: p.downloadFolder.isEmpty
-            ? {for (final f in _filesOf(p)) path.dirname(f), folderFor(p)}
+            ? {for (final f in _filesOf(p)) path.dirname(f), own}
             : const [],
       );
     }
@@ -2301,11 +2956,28 @@ class AppState extends ChangeNotifier {
     return failed;
   }
 
-  /// What [findLeftovers] must never offer: every tracked file, and each
-  /// [ownApp] with its backups.
+  /// Deletes the half-finished files of a run that was cut off. For the start,
+  /// once the paused downloads are back.
+  Future<void> clearOrphans() async {
+    // Without the real library, a paused download's would look like no one's.
+    if (savingHeld != null) return;
+    for (final folder in {
+      for (final p in _projects) path.canonicalize(folderFor(p)),
+    }) {
+      await downloads.clearOrphans(folder);
+    }
+  }
+
+  /// What [findLeftovers] must never offer: every file in use or kept, what a
+  /// download has so far, and each [ownApp] with its backups.
   Set<String> get _kept => {
+    for (final f in downloads.partFiles) path.canonicalize(f),
     for (final p in _projects) ...[
-      for (final f in _filesOf(p)) path.canonicalize(f),
+      for (final f in [
+        ..._currentFiles(p),
+        for (final old in _keptOld(p)) old.file,
+      ])
+        path.canonicalize(f),
       // A first install unpacks before the project knows its app.
       if (installs.of(p.id) != null)
         path.canonicalize(path.join(installFolderFor(p), appFolder)),
@@ -2317,15 +2989,19 @@ class AppState extends ChangeNotifier {
   };
 
   /// Old downloads and unused app folders in the download folder. A folder
-  /// the user chose for a project is never looked through.
-  Future<List<Leftover>> leftovers() => findLeftovers(
-    _downloadRoot,
-    keep: _kept,
-    skip: {
-      for (final p in _projects)
-        if (p.downloadFolder.isNotEmpty) path.canonicalize(p.downloadFolder),
-    },
-  );
+  /// the user chose for a project is never looked through. Fails without the
+  /// real library, as every download would look like no project's.
+  Future<List<Leftover>> leftovers() async {
+    if (savingHeld != null) throw StateError('The library did not load.');
+    return findLeftovers(
+      _downloadRoot,
+      keep: _kept,
+      skip: {
+        for (final p in _projects)
+          if (p.downloadFolder.isNotEmpty) path.canonicalize(p.downloadFolder),
+      },
+    );
+  }
 
   /// Recycles [paths] from [leftovers] that are still unused, then folders
   /// they leave empty. Returns those still there, the ones now in use too.
@@ -2377,10 +3053,16 @@ class AppState extends ChangeNotifier {
         (exe == null || await File(exe).exists());
   }
 
-  /// [p]'s saved files, every platform's.
-  List<String> _filesOf(Project p) => [
+  /// The files of the release [p] has now, every platform's.
+  List<String> _currentFiles(Project p) => [
     ?p.downloadedFile,
     for (final e in p.extraFiles.values) e.file,
+  ];
+
+  /// [p]'s saved files, its older releases' too.
+  List<String> _filesOf(Project p) => [
+    ..._currentFiles(p),
+    for (final f in p.oldFiles) f.file,
   ];
 
   /// Has saved files on disk to delete along with it.
@@ -2400,23 +3082,40 @@ class AppState extends ChangeNotifier {
     downloads.cancel(id);
     installs.dismiss(id);
     _projects.removeWhere((p) => p.id == id);
+    _retract(id);
+    _notes.removeWhere((n) => n.projectId == id);
+    _announced.remove(id);
+    _installAfter.remove(id);
     _errors.remove(id);
     _waiting.remove(id);
     _missing.remove(id);
     _asked.remove(id);
-    _history.remove(id);
-    _readmes.remove(id);
+    unawaited(_history.remove(id));
+    unawaited(_readmes.remove(id));
     _checkedAt.remove(id);
     _askedAt.remove(id);
   }
 
-  /// Creates a folder and returns its id.
+  /// Whether a folder, [except] this one, already has [name].
+  bool folderNameTaken(String name, {String? except}) {
+    final wanted = name.trim().toLowerCase();
+    return _folders.any(
+      (f) => f.id != except && f.name.toLowerCase() == wanted,
+    );
+  }
+
+  /// Creates a folder and returns its id. A [name] that is taken, as by
+  /// another group the host calls the same, gets a number.
   Future<String> createFolder(
     String name, {
     FolderSource source = FolderSource.local,
   }) async {
-    final slug = name
-        .trim()
+    final wanted = name.trim().isEmpty ? 'Folder' : name.trim();
+    var free = wanted;
+    for (var n = 2; folderNameTaken(free); n++) {
+      free = '$wanted $n';
+    }
+    final slug = wanted
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
         .replaceAll(RegExp(r'^-+|-+$'), '');
@@ -2426,28 +3125,34 @@ class AppState extends ChangeNotifier {
     for (var n = 2; folderById(id) != null; n++) {
       id = '$base-$n';
     }
-    _folders.add(Folder(id: id, name: name.trim(), source: source));
+    _folders.add(Folder(id: id, name: free, source: source));
     await _changed();
     return id;
   }
 
-  /// The projects that leave the library when folder [id] is deleted.
-  List<Project> onlyInFolder(String id) => [
-    for (final p in _projects)
-      if (p.folderIds.length == 1 && p.folderIds.single == id) p,
-  ];
+  /// Gives folder [id] another name, unless that is blank or taken. Its id,
+  /// place and projects stay.
+  Future<void> renameFolder(String id, String name) async {
+    final folder = folderById(id);
+    final wanted = name.trim();
+    if (folder == null ||
+        wanted.isEmpty ||
+        wanted == folder.name ||
+        folderNameTaken(wanted, except: id)) {
+      return;
+    }
+    _replaceFolder(folder.copyWith(name: wanted));
+    await _changed();
+  }
 
-  /// Deletes a folder and the projects only it holds. One also in another
-  /// folder stays there.
+  /// Deletes a folder. Its projects stay in the library.
   Future<void> deleteFolder(String id) async {
-    final gone = {for (final p in onlyInFolder(id)) p.id};
     _folders.removeWhere((f) => f.id == id);
-    for (final p in _projects.where((p) => p.folderIds.contains(id)).toList()) {
-      if (gone.contains(p.id)) {
-        _drop(p.id);
-      } else {
-        _replace(p.copyWith(folderIds: [...p.folderIds]..remove(id)));
-      }
+    for (final p in inFolder(id)) {
+      _edit(
+        p.id,
+        (now) => now.copyWith(folderIds: [...now.folderIds]..remove(id)),
+      );
     }
     await _changed();
   }
@@ -2455,59 +3160,58 @@ class AppState extends ChangeNotifier {
   /// New settings apply from the next check.
   Future<void> updateSettings(Settings s) async {
     final sourceChanged = s.githubSource != _settings.githubSource;
-    // Picks are kept per project, and the platforms change what they are.
-    if (!listEquals(s.platforms, _settings.platforms)) _picks = Expando();
     // Anything an install switch was holding can go now, not next check.
     final freed =
         (s.autoInstall && !_settings.autoInstall) ||
         _settings.autoInstallOff.any((m) => !s.autoInstallOff.contains(m));
-    _settings = s;
-    downloads.maxActive = s.maxDownloads;
-    onSettings?.call(s);
+    _applySettings(s);
     await _changed();
     if (sourceChanged) await refreshCliStatus();
     if (freed) unawaited(runAutomatic());
   }
 
+  /// Puts [s] in place. The caller tells the screens and saves.
+  void _applySettings(Settings s) {
+    // Picks are kept per project, and the platforms change what they are.
+    if (!listEquals(s.platforms, _settings.platforms)) _picks = Expando();
+    _settings = s;
+    if (paused) installs.dropUnattended();
+    downloads.maxActive = s.maxDownloads;
+    onSettings?.call(s);
+  }
+
   /// Applies a check result made from [checked]. A project removed meanwhile
-  /// is ignored. One the user changed meanwhile (marked seen, toggled a
-  /// setting) keeps those changes and only takes the host's fresh metadata,
-  /// because its state was computed from values that no longer hold.
-  void _apply(Project checked, CheckResult r) {
+  /// is ignored. One that changed meanwhile (marked seen, downloaded, a
+  /// setting toggled) is judged again as it is now, from the same answer.
+  void _apply(UpdateChecker checker, Project checked, CheckResult result) {
     final current = byId(checked.id);
     if (current == null) return;
-    final fresh = r.project;
-    _history.remove(checked.id);
-    _readmes.remove(checked.id);
-    _replace(
-      identical(current, checked)
-          ? fresh
-          : current.refreshed(
-              owner: fresh.owner,
-              stars: fresh.stars,
-              description: fresh.description,
-              topics: fresh.topics,
-              isArchived: fresh.isArchived,
-              state: current.state,
-              latestRelease: current.latestRelease,
-              seenVersion: current.seenVersion,
-              // Anything downloaded meanwhile keeps its date too.
-              releaseDates: {...current.releaseDates, ...fresh.releaseDates},
-            ),
-    );
+    unawaited(_history.remove(checked.id));
+    unawaited(_readmes.remove(checked.id));
+    var r = result;
+    if (!identical(current, checked)) {
+      final answer = result.answer;
+      // Its checks were off, so no host was asked and there is no news.
+      if (answer == null) return;
+      r = checker.judge(current, answer);
+    }
+    // [r] was judged from [current], with no wait since.
+    _edit(checked.id, (_) => r.project);
     _record(r);
   }
 
   Future<void> _update(String id, Project Function(Project) change) async {
-    final p = byId(id);
-    if (p == null) return;
-    _replace(change(p));
+    if (_indexOf(id) < 0) return;
+    _edit(id, change);
     await _changed();
   }
 
-  void _replace(Project p) {
-    final i = _projects.indexWhere((x) => x.id == p.id);
-    if (i >= 0) _projects[i] = p;
+  /// The one way a project in the library changes. [change] gets it as it is
+  /// now and must build on that: a project read before an await is out of
+  /// date, and writing it back undoes whatever finished meanwhile.
+  void _edit(String id, Project Function(Project now) change) {
+    final i = _indexOf(id);
+    if (i >= 0) _projects[i] = change(_projects[i]);
   }
 
   void _record(CheckResult r) {
@@ -2517,11 +3221,11 @@ class AppState extends ChangeNotifier {
     error == null ? _errors.remove(id) : _errors[id] = error;
     _askedAt[id] = clock();
     if (error == null) _checkedAt[id] = clock();
+    if (r.project.checksEnabled && !(error?.noAnswer ?? false)) {
+      _down.remove(hostLabel(r.project));
+    }
     final waiting = r.waiting;
-    final left = r.waitLeft;
-    waiting == null || left == null
-        ? _waiting.remove(id)
-        : _waiting[id] = Waiting(waiting, left);
+    waiting == null ? _waiting.remove(id) : _waiting[id] = waiting;
   }
 
   Future<void> _changed() async {
@@ -2529,29 +3233,48 @@ class AppState extends ChangeNotifier {
     await _save();
   }
 
-  /// The library follows the download folder, so syncing that folder syncs
-  /// it too.
-  Future<void> _save() async {
+  /// Saves the library in the download folder, moving it there when another
+  /// folder was picked. False when that did not happen.
+  Future<bool> _save() async {
     final s = store;
-    if (s == null) return;
+    if (s == null) return true;
+    if (_firstRun || savingHeld != null) return false;
     // Copies: a save is written later, and the lists may change meanwhile.
     final data = LibraryData(
       folders: List.of(_folders),
       projects: List.of(_projects),
       keptApps: Map.of(_keptApps),
+      // One of the library before may have gone on after a switch, and paused.
+      downloads: [
+        for (final d in downloads.paused)
+          if (byId(d.projectId) != null) d,
+      ],
       settings: _settings,
     );
-    final to = _libraryIn(_settings.downloadFolder);
-    final moving = s.pointer != null && !path.equals(to.path, s.file.path);
-    if (_lost && !moving) return;
-    _lost = false;
+    final to = _saveTo(s);
+    final held = _held;
+    var saved = true;
     try {
-      moving
-          ? await s.moveTo(_settings.downloadFolder, to, data)
-          : await s.save(data);
+      saved = s.pointer == null
+          ? await s.save(data)
+          : await s.saveIn(_settings.downloadFolder, to, data);
+    } on FolderNotRemembered catch (e) {
+      _sayNotRemembered(e);
     } on Object catch (e) {
-      _notice = 'Could not save the library: $e';
+      debugPrint('$e');
+      final why = e is FileSystemException && isDiskFull(e)
+          ? diskFullReason
+          : 'Check that the drive is connected and that the folder allows '
+                'changes.';
+      _notice =
+          'Could not save the library in ${to.parent.path}. $why '
+          'Repo Updater tries again with your next change.';
       notifyListeners();
+      return false;
     }
+    // Unless another library was switched to while this was written.
+    if (_held == held) _held = null;
+    _sayReplaced(s);
+    return saved;
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show utf8;
 import 'dart:io';
 import 'dart:math' show max;
 
@@ -7,12 +8,16 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 
+import '../models/paused_download.dart';
 import '../models/project.dart';
 
 const _maxRetries = 3;
 
 /// With no known size, this many bytes move the border one full lap.
 const _bytesPerLap = 8 * 1024 * 1024;
+
+/// The most [DownloadService.readText] takes in. A hash file is under 1 KB.
+const _maxText = 16 * 1024;
 
 enum DownloadStatus { queued, running, paused, failed }
 
@@ -25,8 +30,8 @@ String safeName(String name) {
       .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_')
       .replaceAll(RegExp(r'[. ]+$'), '');
   if (clean.isEmpty) return '_';
-  // Room under the file systems' 255 for `.part` and a number. The end holds
-  // the type, so the middle goes.
+  // Room under the file systems' 255 for [partSuffix] and a number. The end
+  // holds the type, so the middle goes.
   if (clean.length > 200) {
     clean = clean.substring(0, 150) + clean.substring(clean.length - 50);
   }
@@ -44,13 +49,24 @@ const diskFullReason = 'Not enough free space.';
 const diskFullFix = 'Free some storage and retry.';
 
 const _insecure = _Failure('This file has no secure link.');
+
+/// [link], when it is secure. These are programs the user may run, and what
+/// vouches for them: never over plain http.
+Uri _secure(Uri? link) =>
+    link != null && link.isScheme('https') ? link : throw _insecure;
+
 const _changedOnServer = _Failure(
   'The file changed on the server.',
   retry: true,
 );
 
+/// A half-finished file is the app's own only if its name ends in this. A
+/// plain `.part` may be any program's, as may one an older version of the app
+/// left, so those only go when the user picks them in Clean up.
+const partSuffix = '.repo-updater.part';
+
 /// Where [file] is kept while it is still coming in.
-File _partOf(String file) => File('$file.part');
+File _partOf(String file) => File('$file$partSuffix');
 
 /// Whether [e] failed on a full disk: ENOSPC on Linux, Android and macOS,
 /// ERROR_DISK_FULL on Windows.
@@ -248,13 +264,25 @@ class Download {
   bool _placing = false;
 
   /// True once the `.part` file is this job's. Only then may it delete it.
+  /// One that is no job's was left by a run that was cut off.
   bool _begun = false;
+
+  /// How many bytes of the file are on disk.
+  int _received = 0;
 
   /// Identifies the bytes on disk, so a resume can't mix two uploads.
   String? _validator;
   _Stop? _stop;
   http.Client? _client;
+
+  /// Done once the last try has let go of the file.
+  Future<void> _ended = Future.value();
   Completer<void>? _wake;
+
+  /// Shows [_received] in [progress], against [total] when that is known.
+  void _show(int? total) => progress.value = total == null
+      ? _received / _bytesPerLap
+      : _received / total;
 }
 
 class _Failure implements Exception {
@@ -263,10 +291,10 @@ class _Failure implements Exception {
   final bool retry;
 }
 
-/// The download queue. Pause, resume and retry share
-/// one path: stop the stream, keep the `.part` file, ask for the rest with an
-/// HTTP Range header. Jobs live in memory, so closing the app ends them; a
-/// `.part` left behind is replaced when that file is next downloaded.
+/// The download queue. Pause, resume and retry share one path: stop the
+/// stream, keep the `.part` file, ask for the rest with an HTTP Range header.
+/// Jobs live in memory, so closing the app ends them, apart from the [paused]
+/// ones, which the library keeps for [restore].
 class DownloadService extends ChangeNotifier {
   DownloadService({
     http.Client Function()? newClient,
@@ -282,8 +310,18 @@ class DownloadService extends ChangeNotifier {
   /// A connection silent for this long counts as dropped.
   final Duration stallLimit;
 
+  /// Whether the file a download takes the place of stays on disk.
+  bool Function(Download)? keepsPrevious;
+
   /// Called once a file is in place.
   void Function(Download)? onFinished;
+
+  /// Called whenever [paused] has changed, to save it.
+  Future<void> Function()? onPausedChanged;
+
+  /// The paused jobs [onPausedChanged] last heard of, and its work on them.
+  var _toldPaused = <Download>{};
+  Future<void> _pausedSaved = Future.value();
 
   final _jobs = <String, Download>{};
   final _failures = StreamController<Download>.broadcast();
@@ -305,12 +343,19 @@ class DownloadService extends ChangeNotifier {
         j.status == DownloadStatus.queued || j.status == DownloadStatus.running,
   );
 
-  /// A small text file from a host, or null when it can't be had.
+  /// A small text file from a host, or null when it can't be had, is too big
+  /// or isn't all on secure links.
   Future<String?> readText(String url) async {
     final client = _newClient();
     try {
-      final response = await client.get(Uri.parse(url)).timeout(stallLimit);
-      return response.statusCode == 200 ? response.body : null;
+      final response = await _get(client, _secure(Uri.tryParse(url)));
+      if (response.statusCode != 200) return null;
+      final bytes = <int>[];
+      await for (final chunk in response.stream.timeout(stallLimit)) {
+        bytes.addAll(chunk);
+        if (bytes.length > _maxText) return null;
+      }
+      return utf8.decode(bytes, allowMalformed: true);
     } on Exception {
       return null;
     } finally {
@@ -329,17 +374,15 @@ class DownloadService extends ChangeNotifier {
     DateTime? publishedAt,
   }) {
     if (_closing) return;
-    // One that failed makes way; anything else is already on it.
+    // One that failed makes way, and so does one paused on another release,
+    // which would keep the new one out for good. Anything else is on it.
     final current = _jobs[projectId];
     if (current != null) {
-      if (current.status != DownloadStatus.failed) return;
-      // The same file's `.part` is the new job's to clear. Dropping it here
-      // too would have both deleting it at once.
-      if (current.file == file) {
-        _jobs.remove(projectId);
-      } else {
-        unawaited(_drop(current));
-      }
+      final past =
+          current.status == DownloadStatus.failed ||
+          (current.status == DownloadStatus.paused && current.tag != tag);
+      if (!past) return;
+      unawaited(_drop(current));
     }
     _jobs[projectId] = Download._(
       projectId: projectId,
@@ -350,7 +393,7 @@ class DownloadService extends ChangeNotifier {
       platform: platform,
       publishedAt: publishedAt,
     );
-    notifyListeners();
+    _changed();
     _pump();
   }
 
@@ -366,37 +409,120 @@ class DownloadService extends ChangeNotifier {
     job!
       ..status = DownloadStatus.queued
       ..error = null;
-    notifyListeners();
+    _changed();
     _pump();
   }
 
-  /// Set for good by [discardUnfinished]: nothing new starts.
+  Set<Download> get _paused => {
+    for (final j in _jobs.values)
+      if (j.status == DownloadStatus.paused) j,
+  };
+
+  /// The paused downloads, as [restore] takes them.
+  List<PausedDownload> get paused => [
+    for (final j in _paused)
+      PausedDownload(
+        projectId: j.projectId,
+        tag: j.tag,
+        asset: j.asset,
+        file: j.file,
+        previousFile: j.previousFile,
+        platform: j.platform,
+        publishedAt: j.publishedAt,
+        validator: j._validator,
+      ),
+  ];
+
+  /// Tells of a change to the jobs. Every change ends here, so none can leave
+  /// the saved paused downloads behind.
+  void _changed() {
+    final now = _paused;
+    if (!setEquals(now, _toldPaused)) {
+      _toldPaused = now;
+      _pausedSaved = onPausedChanged?.call() ?? Future.value();
+    }
+    notifyListeners();
+  }
+
+  /// Takes over the [paused] downloads of the library just opened, still
+  /// paused. Those of the one before leave: they stay saved with that one.
+  /// All are in place at once; how far each got is read from disk after.
+  Future<void> restore(Iterable<PausedDownload> paused) async {
+    _jobs.removeWhere((_, j) => j.status == DownloadStatus.paused);
+    _toldPaused = {};
+    for (final d in paused) {
+      cancel(d.projectId);
+    }
+    for (final d in paused) {
+      _jobs.putIfAbsent(
+        d.projectId,
+        () =>
+            Download._(
+                projectId: d.projectId,
+                tag: d.tag,
+                asset: d.asset,
+                file: d.file,
+                previousFile: d.previousFile,
+                platform: d.platform,
+                publishedAt: d.publishedAt,
+              )
+              ..status = DownloadStatus.paused
+              ..determinate = d.asset.sizeBytes > 0
+              .._begun = true
+              .._validator = d.validator,
+      );
+    }
+    // As the library has it, so there is nothing to save.
+    _toldPaused = _paused;
+    for (final job in _toldPaused) {
+      final part = await _partOf(job.file).stat();
+      // Resumed, cancelled or replaced meanwhile.
+      if (!_paused.contains(job)) continue;
+      final size = job.asset.sizeBytes;
+      // Gone, or not the bytes of this file.
+      if (part.type != FileSystemEntityType.file ||
+          (size > 0 && part.size > size)) {
+        unawaited(_drop(job));
+        continue;
+      }
+      job
+        .._received = part.size
+        .._show(size > 0 ? size : null);
+    }
+  }
+
+  /// Set for good by [stopForQuit]: nothing new starts.
   bool _closing = false;
 
-  /// Drops every download and its half-finished file, for quitting.
-  Future<void> discardUnfinished() async {
+  /// Drops every download that isn't paused, with its half-finished file.
+  Future<void> stopForQuit() async {
     _closing = true;
-    // A running one removes its file once its stream has closed, which is
+    bool settled(Download j) => j.status == DownloadStatus.paused;
+    // A cancelled one removes its file once its stream has closed, which is
     // given two seconds. A file being moved into place is always waited for.
     for (
       var i = 0;
-      _jobs.isNotEmpty && (i < 100 || _jobs.values.any((j) => j._placing));
+      (_dropping.isNotEmpty || !_jobs.values.every(settled)) &&
+          (i < 100 || _jobs.values.any((j) => j._placing));
       i++
     ) {
       for (final job in _jobs.values.toList()) {
-        cancel(job.projectId);
+        // Pause was pressed just before: it only has to get there.
+        final pausing =
+            job.status == DownloadStatus.running && job._stop == _Stop.pause;
+        if (!settled(job) && !pausing) cancel(job.projectId);
       }
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
-    await Future.wait(_dropping);
   }
 
+  /// Ends a download and forgets it at once. One whose file is being moved
+  /// into place is as good as done, and finishes.
   void cancel(String projectId) {
     final job = _jobs[projectId];
     if (job == null) return;
-    job.status == DownloadStatus.running
-        ? _halt(projectId, _Stop.cancel)
-        : unawaited(_drop(job));
+    _halt(projectId, _Stop.cancel);
+    if (!job._placing) unawaited(_drop(job));
   }
 
   void _halt(String projectId, _Stop stop) {
@@ -408,6 +534,36 @@ class DownloadService extends ChangeNotifier {
     job._wake = null;
   }
 
+  /// The download the `.part` of [file] belongs to. Never more than one.
+  Download? _ownerOf(String file) => _jobs.values
+      .where((j) => j._begun && path.equals(j.file, file))
+      .firstOrNull;
+
+  /// Where every download here keeps its half-finished file.
+  Iterable<String> get partFiles =>
+      _jobs.values.map((j) => _partOf(j.file).path);
+
+  /// Deletes the app's half-finished files in [folder] that no download owns.
+  Future<void> clearOrphans(String folder) async {
+    final List<FileSystemEntity> found;
+    try {
+      found = await Directory(folder).list(followLinks: false).toList();
+    } on FileSystemException {
+      return; // Nothing downloaded there yet.
+    }
+    for (final f in found.whereType<File>()) {
+      if (!f.path.endsWith(partSuffix)) continue;
+      final file = f.path.substring(0, f.path.length - partSuffix.length);
+      if (_ownerOf(file) != null) continue;
+      // Nothing awaited in between: a download could claim the file.
+      try {
+        f.deleteSync();
+      } on FileSystemException {
+        // In use: a cancelled download removes it, or the next start does.
+      }
+    }
+  }
+
   void _pump() {
     if (_closing) return;
     final running = _jobs.values
@@ -417,7 +573,9 @@ class DownloadService extends ChangeNotifier {
         .where((j) => j.status == DownloadStatus.queued)
         .take(max(0, _maxActive - running))
         .toList();
-    next.forEach(_run);
+    for (final job in next) {
+      job._ended = _run(job);
+    }
   }
 
   Future<void> _run(Download job) async {
@@ -425,13 +583,16 @@ class DownloadService extends ChangeNotifier {
       ..status = DownloadStatus.running
       ..error = null
       .._stop = null;
-    notifyListeners();
-    final taken = _jobs.values.any(
-      (j) => !identical(j, job) && j._begun && path.equals(j.file, job.file),
-    );
-    if (taken) return _failed(job, 'Another project is saving this file.');
+    _changed();
+    final owner = _ownerOf(job.file);
+    if (owner != null && !identical(owner, job)) {
+      return _failed(job, 'Another project is saving this file.');
+    }
     final part = _partOf(job.file);
-    for (var attempt = 0; ; attempt++) {
+    // Drops since the file last got further than it had ever been.
+    var drops = 0;
+    var furthest = job._received;
+    while (true) {
       String reason;
       var retry = false;
       try {
@@ -442,7 +603,9 @@ class DownloadService extends ChangeNotifier {
           job.savedFile = await placeDownload(
             part,
             job.file,
-            previousFile: job.previousFile,
+            previousFile: (keepsPrevious?.call(job) ?? false)
+                ? null
+                : job.previousFile,
           );
         } finally {
           job._placing = false;
@@ -459,10 +622,14 @@ class DownloadService extends ChangeNotifier {
         reason = 'Connection lost.';
         retry = true;
       }
-      if (job._stop == null && retry && attempt < _maxRetries) {
+      if (job._received > furthest) {
+        furthest = job._received;
+        drops = 0;
+      }
+      if (job._stop == null && retry && drops < _maxRetries) {
         final wake = job._wake = Completer<void>();
         await Future.any([
-          Future<void>.delayed(retryWait * (1 << attempt)),
+          Future<void>.delayed(retryWait * (1 << drops++)),
           wake.future,
         ]);
         job._wake = null;
@@ -473,16 +640,43 @@ class DownloadService extends ChangeNotifier {
     }
   }
 
+  /// Asks for [link]. Follows its redirects itself, so that every address on
+  /// the way is seen.
+  Future<http.StreamedResponse> _get(
+    http.Client client,
+    Uri link, [
+    Map<String, String> headers = const {},
+  ]) async {
+    var url = link;
+    for (var hops = 0; ; hops++) {
+      final request = http.Request('GET', url)
+        ..followRedirects = false
+        ..headers.addAll(headers);
+      final response = await client.send(request).timeout(stallLimit);
+      final to = response.headers['location'];
+      if (to == null ||
+          !const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
+        return response;
+      }
+      await response.stream.drain<void>().timeout(stallLimit);
+      url = _secure(url.resolve(to));
+      if (hops == 5) throw const _Failure('Too many redirects.');
+    }
+  }
+
   /// One try at fetching whatever [part] is still missing.
   Future<void> _fetch(Download job, File part) async {
-    final uri = Uri.tryParse(job.asset.url);
-    // These are programs the user may run: never over plain http.
-    if (uri == null || !uri.isScheme('https')) {
-      throw _insecure;
-    }
+    final link = _secure(Uri.tryParse(job.asset.url));
     if (!job._begun) {
       // Before any await, so a job starting right after sees the claim.
       job._begun = true;
+      // A cancelled download may still have this very file open.
+      await Future.wait([
+        for (final MapEntry(key: old, value: done) in _dropping.entries)
+          if (path.equals(old.file, job.file)) done,
+      ]);
+      // Saved as paused, the one before would take these bytes for its own.
+      await _pausedSaved;
       // Left by a run that ended with the app, maybe of another version.
       if (await part.exists()) await part.delete();
     }
@@ -494,29 +688,16 @@ class DownloadService extends ChangeNotifier {
     final client = job._client = _newClient();
     try {
       if (job._stop != null) return;
-      var url = uri;
-      for (var hops = 0; ; hops++) {
-        // Redirects are followed here, so every address on the way is seen.
-        final request = http.Request('GET', url)
-          ..followRedirects = false
-          // Byte offsets must mean the same thing in every request.
-          ..headers['Accept-Encoding'] = 'identity';
-        if (have > 0) {
-          request.headers['Range'] = 'bytes=$have-';
+      final response = await _get(client, link, {
+        // Byte offsets must mean the same thing in every request.
+        'Accept-Encoding': 'identity',
+        if (have > 0) ...{
+          'Range': 'bytes=$have-',
           // A re-uploaded file comes back whole (200) instead of as a tail.
-          request.headers['If-Range'] = validator!;
-        }
-        final response = await client.send(request).timeout(stallLimit);
-        final to = response.headers['location'];
-        if (to == null ||
-            !const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
-          return await _save(job, part, response, have);
-        }
-        await response.stream.drain<void>().timeout(stallLimit);
-        url = url.resolve(to);
-        if (!url.isScheme('https')) throw _insecure;
-        if (hops == 5) throw const _Failure('Too many redirects.');
-      }
+          'If-Range': validator!,
+        },
+      });
+      await _save(job, part, response, have);
     } finally {
       client.close();
       job._client = null;
@@ -558,17 +739,17 @@ class DownloadService extends ChangeNotifier {
     }
     // 200 means the server ignored Range and is sending the whole file.
     if (status == 200) job._validator = _validatorOf(response.headers);
-    var received = status == 206 ? have : 0;
+    job._received = status == 206 ? have : 0;
     final length = response.contentLength;
     final size = job.asset.sizeBytes;
     final total = length != null
-        ? received + length
+        ? job._received + length
         : size > 0
         ? size
         : null;
     if (job.determinate != (total != null)) {
       job.determinate = total != null;
-      notifyListeners();
+      _changed();
     }
     // Not openWrite: an IOSink holds write errors until close, so a full disk
     // would only fail after the whole file had streamed past.
@@ -579,15 +760,13 @@ class DownloadService extends ChangeNotifier {
       await for (final chunk in response.stream.timeout(stallLimit)) {
         if (job._stop != null) return;
         await out.writeFrom(chunk);
-        received += chunk.length;
-        job.progress.value = total == null
-            ? received / _bytesPerLap
-            : received / total;
+        job._received += chunk.length;
+        job._show(total);
       }
     } finally {
       await out.close();
     }
-    if (job._stop == null && total != null && received != total) {
+    if (job._stop == null && total != null && job._received != total) {
       throw const _Failure('Connection lost.', retry: true);
     }
   }
@@ -595,7 +774,7 @@ class DownloadService extends ChangeNotifier {
   void _finished(Download job) {
     _jobs.remove(job.projectId);
     onFinished?.call(job);
-    notifyListeners();
+    _changed();
     _pump();
   }
 
@@ -604,26 +783,36 @@ class DownloadService extends ChangeNotifier {
       ..status = DownloadStatus.failed
       ..error = reason;
     _failures.add(job);
-    notifyListeners();
+    _changed();
     _pump();
   }
 
-  Future<void> _stopped(Download job) async {
-    if (job._stop == _Stop.cancel) return _drop(job);
+  void _stopped(Download job) {
+    if (job._stop == _Stop.cancel) {
+      // Still here only if it was being moved into place, which failed.
+      if (identical(_jobs[job.projectId], job)) unawaited(_drop(job));
+      return;
+    }
     job.status = DownloadStatus.paused;
-    notifyListeners();
+    _changed();
     _pump();
   }
 
-  final _dropping = <Future<void>>{};
+  /// Cancelled downloads whose file isn't gone yet.
+  final _dropping = <Download, Future<void>>{};
+
+  /// Done once every cancelled download has cleared its files.
+  @visibleForTesting
+  Future<void> get dropped => Future.wait(_dropping.values);
 
   Future<void> _drop(Download job) {
     _jobs.remove(job.projectId);
-    notifyListeners();
+    final done = job._ended.then((_) => _deletePart(job));
+    // Before the next one starts, which may want the same file.
+    _dropping[job] = done;
+    _changed();
     _pump();
-    final done = _deletePart(job);
-    _dropping.add(done);
-    return done.whenComplete(() => _dropping.remove(done));
+    return done.whenComplete(() => _dropping.remove(job));
   }
 
   Future<void> _deletePart(Download job) async {

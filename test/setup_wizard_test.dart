@@ -1,52 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:path/path.dart' as p;
 import 'package:repo_updater/models/project.dart';
+import 'package:repo_updater/screens/settings_screen.dart';
 import 'package:repo_updater/screens/setup_wizard.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/library_store.dart';
-import 'package:repo_updater/services/update_checker.dart';
-import 'package:repo_updater/theme/app_theme.dart';
-import 'package:repo_updater/theme/ui_tokens.dart';
 import 'package:repo_updater/widgets/setting_rows.dart';
 
 import 'fixtures.dart';
+import 'pump.dart';
 
 void main() {
-  AppState make({String? cliToken, TokenCheck? answer}) => AppState(
+  AppState make({String? cliToken, TokenCheck? answer}) => stateWith(
     readCliToken: () async => cliToken,
     checkToken: (_, _) async => answer ?? (login: 'me', error: null),
-    checkerFor: (s) => UpdateChecker(
-      hosts: {Host.github: FakeHost({})},
-      clock: () => fixedNow,
-      window: s.window,
-    ),
   );
 
   Future<void> open(WidgetTester tester, AppState state) async {
     await tester.binding.setSurfaceSize(const Size(900, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildTheme(UiTokens.light, Brightness.light),
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: TextButton(
-              onPressed: () => showSetupWizard(context, state),
-              child: const Text('open'),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('open'));
-    await tester.pumpAndSettle();
+    await openWith(tester, (context) => showSetupWizard(context, state));
   }
 
   Future<void> next(WidgetTester tester) async {
@@ -132,23 +114,23 @@ void main() {
     final state = make(cliToken: 't');
     await open(tester, state);
     expect(state.accounts.of(Host.github), isNull);
-    expect(find.text('Sign in another way'), findsOneWidget);
-    await tester.tap(find.text('Use that sign-in'));
+    expect(find.text('Connect another way'), findsOneWidget);
+    await tester.tap(find.text('Connect with GitHub CLI'));
     await tester.pumpAndSettle();
     expect(state.accounts.of(Host.github)?.login, 'me');
-    expect(find.text('Signed in to GitHub as @me'), findsOneWidget);
+    expect(find.text('Connected to GitHub as @me'), findsOneWidget);
     expect(find.text('Use a different account'), findsOneWidget);
   });
 
-  testWidgets('signed out, there are no stars to tick and it says why', (
+  testWidgets('not connected, there are no stars to tick and it says why', (
     tester,
   ) async {
     await open(tester, make());
-    expect(find.text('Sign in to GitHub'), findsOneWidget);
+    expect(find.text('Connect GitHub'), findsOneWidget);
     await next(tester);
     expect(find.textContaining('All my stars'), findsNothing);
     expect(
-      find.text('Sign in to import your stars and star lists.'),
+      find.text('Connect GitHub to import your stars and star lists.'),
       findsOneWidget,
     );
   });
@@ -168,18 +150,12 @@ void main() {
 
   testWidgets('links pasted one per line grow the field and Ctrl+Enter adds '
       'them all', (tester) async {
-    final state = AppState(
+    final state = stateWith(
+      host: FakeHost({
+        'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
+        'other': repoInfo([rel('v1', const Duration(days: 2))]),
+      }),
       readCliToken: () async => null,
-      checkerFor: (s) => UpdateChecker(
-        hosts: {
-          Host.github: FakeHost({
-            'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
-            'other': repoInfo([rel('v1', const Duration(days: 2))]),
-          }),
-        },
-        clock: () => fixedNow,
-        window: s.window,
-      ),
     );
     await open(tester, state);
     await next(tester);
@@ -202,19 +178,13 @@ void main() {
   testWidgets('only projects added in this run are listed and removable', (
     tester,
   ) async {
-    final state = AppState(
+    final state = stateWith(
+      host: FakeHost({
+        'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
+      }),
       readCliToken: () async => null,
       checkToken: (_, _) async => (login: 'me', error: null),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {
-          Host.github: FakeHost({
-            'fresh': repoInfo([rel('v1', const Duration(days: 2))]),
-          }),
-        },
-        clock: () => fixedNow,
-        window: s.window,
-      ),
-      initial: LibraryData(projects: [fixtureProject('tunebox')]),
+      data: LibraryData(projects: [fixtureProject('tunebox')]),
     );
     final old = '${state.projects.single.owner}/tunebox';
     await open(tester, state);
@@ -269,14 +239,7 @@ void main() {
     final gate = Completer<void>();
     await open(
       tester,
-      AppState(
-        readCliToken: () async => null,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: SlowHost(gate, {})},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
-      ),
+      stateWith(host: SlowHost(gate, {}), readCliToken: () async => null),
     );
     await next(tester);
     await tester.enterText(find.byType(TextField), 'acme/slow');
@@ -290,11 +253,79 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('skipping closes the wizard', (tester) async {
-    await open(tester, make());
+  testWidgets('closing the wizard ends the add that is running', (
+    tester,
+  ) async {
+    // More than go out at once, so some would start after it closed.
+    final names = [for (var i = 0; i < 14; i++) 'r$i'];
+    final gate = Completer<void>();
+    final state = stateWith(
+      host: SlowHost(gate, {
+        for (final n in names)
+          n: repoInfo([rel('v1', const Duration(days: 3))]),
+      }),
+    );
+    await open(tester, state);
+    await next(tester);
+    await tester.enterText(
+      find.byType(TextField),
+      names.map((n) => 'github.com/acme/$n').join('\n'),
+    );
+    await tester.pump();
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Close'));
+    await settle(tester);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(state.projects, hasLength(12));
+  });
+
+  testWidgets('Escape leaves the wizard open, with its links and its add', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    final state = stateWith(
+      host: SlowHost(gate, {
+        'slow': repoInfo([rel('v1', const Duration(days: 3))]),
+      }),
+    );
+    await open(tester, state);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byType(SetupWizard), findsOneWidget);
+    await next(tester);
+    await tester.enterText(find.byType(TextField), 'acme/slow');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byType(SetupWizard), findsOneWidget);
+    expect(mainLabel(tester), 'Add 1 link');
+
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.byType(SetupWizard), findsOneWidget);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(state.projects, hasLength(1));
+  });
+
+  testWidgets('skipping closes the wizard and saves the library', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('skip_setup');
+    addTearDown(() => tester.runAsync(() => deleteWhenFree(dir)));
+    final file = File(p.join(dir.path, LibraryStore.fileName));
+    final state = stateWith(store: LibraryStore(file));
+    await tester.runAsync(state.load);
+    expect(state.firstRun, isTrue);
+    await open(tester, state);
+    expect(file.existsSync(), isFalse);
     await tester.tap(find.text('Skip setup'));
     await tester.pumpAndSettle();
     expect(find.byType(SetupWizard), findsNothing);
+    await pumpUntil(tester, file.existsSync);
   });
 
   testWidgets('a refused GitHub CLI token says so', (tester) async {
@@ -308,10 +339,10 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('Use that sign-in'));
+    await tester.tap(find.text('Connect with GitHub CLI'));
     await tester.pumpAndSettle();
     expect(find.textContaining('could not be used'), findsOneWidget);
-    expect(find.text('Sign in to GitHub'), findsOneWidget);
+    expect(find.text('Connect GitHub'), findsOneWidget);
   });
 
   testWidgets('stars and lists are ticked, and the main button counts them', (
@@ -340,23 +371,17 @@ void main() {
         },
       },
     };
-    final state = AppState(
+    final state = stateWith(
+      host: GitHubApi(
+        MockClient((_) async => http.Response(jsonEncode(lists), 200)),
+        token: 't',
+        readCliToken: () async => null,
+      ),
       readCliToken: () async => 't',
       checkToken: (_, _) async => (login: 'me', error: null),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {
-          Host.github: GitHubApi(
-            MockClient((_) async => http.Response(jsonEncode(lists), 200)),
-            token: 't',
-            readCliToken: () async => null,
-          ),
-        },
-        clock: () => fixedNow,
-        window: s.window,
-      ),
     );
     await open(tester, state);
-    await tester.tap(find.text('Use that sign-in'));
+    await tester.tap(find.text('Connect with GitHub CLI'));
     await tester.pumpAndSettle();
     await next(tester);
     expect(find.text('All my stars (41)'), findsOneWidget);
@@ -430,26 +455,16 @@ void main() {
   });
 
   /// Signed in through the GitHub CLI as me; the token "bob" is bob.
-  AppState signedIn(MockClient client) => AppState(
+  AppState signedIn(MockClient client) => stateWith(
+    host: GitHubApi(client, token: 't', readCliToken: () async => null),
     readCliToken: () async => 't',
     checkToken: (_, token) async =>
         (login: token == 'bob' ? 'bob' : 'me', error: null),
-    checkerFor: (s) => UpdateChecker(
-      hosts: {
-        Host.github: GitHubApi(
-          client,
-          token: 't',
-          readCliToken: () async => null,
-        ),
-      },
-      clock: () => fixedNow,
-      window: s.window,
-    ),
   );
 
   Future<void> toProjects(WidgetTester tester, AppState state) async {
     await open(tester, state);
-    await tester.tap(find.text('Use that sign-in'));
+    await tester.tap(find.text('Connect with GitHub CLI'));
     await tester.pumpAndSettle();
     await next(tester);
   }
@@ -536,17 +551,11 @@ void main() {
   ) async {
     await open(
       tester,
-      AppState(
+      stateWith(
+        host: FakeHost({
+          'solo': repoInfo([rel('v1', const Duration(days: 2))]),
+        }),
         readCliToken: () async => null,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {
-            Host.github: FakeHost({
-              'solo': repoInfo([rel('v1', const Duration(days: 2))]),
-            }),
-          },
-          clock: () => fixedNow,
-          window: s.window,
-        ),
       ),
     );
     await next(tester);
@@ -572,6 +581,29 @@ void main() {
     await tester.tap(find.text('Desktop shortcut for portable apps'));
     await tester.pumpAndSettle();
     expect(state.settings.desktopShortcut, !shortcut);
+  });
+
+  testWidgets('the Downloads step reads the same as Settings', (tester) async {
+    Map<String, String?> notes() => {
+      for (final w in tester.widgetList(
+        find.byWidgetPredicate((w) => w is SettingRow || w is SettingSwitch),
+      ))
+        if (w is SettingRow)
+          w.label: w.note
+        else if (w is SettingSwitch)
+          w.label: w.note,
+    };
+    await open(tester, make());
+    await next(tester);
+    await next(tester);
+    final setup = notes();
+    expect(setup, isNotEmpty);
+    await pumpApp(tester, const Size(1280, 4000), state: make());
+    await tapSettingsPage(tester, SettingsPage.downloads);
+    final settings = notes();
+    for (final MapEntry(key: label, value: note) in setup.entries) {
+      expect(settings, containsPair(label, note));
+    }
   });
 
   testWidgets('the Checking step sets start checks and maturity', (

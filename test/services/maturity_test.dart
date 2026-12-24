@@ -18,7 +18,10 @@ void main() {
       );
       expect(r.offer, isNull);
       expect(r.waiting?.tag, 'v1');
-      expect(r.waitLeft, const Duration(hours: 21));
+      expect(
+        maturesIn(r.waiting!, now: now, window: window),
+        const Duration(hours: 21),
+      );
     });
 
     test('exactly at the window boundary the release is mature', () {

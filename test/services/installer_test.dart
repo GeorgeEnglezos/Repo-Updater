@@ -5,10 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:repo_updater/models/project.dart';
+import 'package:repo_updater/services/device.dart' show toolTimeout;
 import 'package:repo_updater/services/downloads.dart' show diskFullReason;
 import 'package:repo_updater/services/installer.dart';
 
-import '../fixtures.dart' show until;
+import '../fixtures.dart' show deleteWhenFree, pumpUntil, until;
 
 const _reg = r'''
 HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Foo
@@ -26,13 +27,26 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Hidden
     SystemComponent    REG_DWORD    0x1
 ''';
 
+/// Windows only lets administrators and developer mode make links.
+bool _canLink() {
+  final dir = Directory.systemTemp.createTempSync('can_link');
+  try {
+    Link(p.join(dir.path, 'link')).createSync(dir.path);
+    return true;
+  } on FileSystemException {
+    return false;
+  } finally {
+    dir.deleteSync(recursive: true);
+  }
+}
+
 ProcessResult _result(int code, [String out = '']) =>
     ProcessResult(0, code, out, '');
 
 void main() {
   test('inspecting a file that has gone says so, for every type', () async {
     final dir = Directory.systemTemp.createTempSync('inspect_gone');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     for (final name in ['a.exe', 'a.msi', 'a.zip']) {
       await expectLater(
         InstallService().inspect('${dir.path}/$name'),
@@ -44,6 +58,10 @@ void main() {
   late Directory dir;
 
   setUp(() => dir = Directory.systemTemp.createTempSync('installer_test'));
+  tearDown(() => deleteWhenFree(dir));
+
+  String download(String name) =>
+      (File(p.join(dir.path, name))..writeAsStringSync('x')).path;
 
   group('recycle', () {
     test(
@@ -111,7 +129,6 @@ void main() {
       expect(calls.any((c) => c.contains(gone)), isFalse);
     });
   });
-  tearDown(() => dir.deleteSync(recursive: true));
 
   group('a build for another CPU', () {
     // The smallest headers that say which CPU a program is for.
@@ -173,6 +190,13 @@ void main() {
       expect(s.cpuWarning('app.msi'), isNull);
     });
 
+    test('the warning names the CPU the file is for', () {
+      final s = InstallService(os: 'linux', arch: 'arm64');
+      expect(s.cpuWarning('app-armhf.deb'), contains('32-bit ARM'));
+      expect(s.cpuWarning('app-i686.deb'), contains('32-bit Intel or AMD'));
+      expect(s.cpuWarning('app-riscv64.deb'), contains('another kind'));
+    });
+
     test('a name that names both CPUs, a universal build, passes', () {
       final s = InstallService(os: 'windows', arch: 'x64');
       expect(s.cpuWarning('app-x64-arm64.zip'), isNull);
@@ -212,20 +236,43 @@ void main() {
     return status == InstallStatus.done || status == InstallStatus.failed;
   });
 
-  InstallRequest portable(
+  InstallRequest request(
     String file, {
-    String tag = 'v2',
-    InstalledApp? previous,
     String id = 'a',
+    String tag = 'v2',
+    InstallerType? type,
+    String? executable,
+    bool desktop = false,
+    bool silent = false,
+    bool keepShortcuts = false,
+    InstalledApp? previous,
   }) => InstallRequest(
     projectId: id,
     projectName: 'Foo',
     file: file,
     tag: tag,
     folder: p.join(dir.path, 'project'),
-    kind: AppKind.portable,
-    executable: 'bin/foo.exe',
+    kind: type == null ? AppKind.portable : AppKind.installer,
+    type: type,
+    executable: executable,
+    desktop: desktop,
+    silent: silent,
+    keepShortcuts: keepShortcuts,
     previous: previous,
+  );
+
+  InstallRequest portable(
+    String file, {
+    String tag = 'v2',
+    InstalledApp? previous,
+    String id = 'a',
+    String? executable = 'bin/foo.exe',
+  }) => request(
+    file,
+    tag: tag,
+    executable: executable,
+    previous: previous,
+    id: id,
   );
 
   test('a copy failure reads its code the way its system means it', () {
@@ -277,6 +324,85 @@ void main() {
 
       expect(found.map((x) => x.name), ['Foo App', 'My Foo App Tools']);
     });
+  });
+
+  testWidgets('a tool that hangs or is missing means the list is not '
+      'known', (tester) async {
+    for (final os in ['windows', 'macos', 'linux']) {
+      for (final run in <Run>[
+        (_, _, {environment}) => Completer<ProcessResult>().future,
+        (exe, args, {environment}) => throw ProcessException(exe, args),
+      ]) {
+        final listed = InstallService(os: os, run: run).listPrograms();
+        await tester.pump(toolTimeout);
+        expect(await listed, isEmpty, reason: os);
+      }
+    }
+  });
+
+  testWidgets('rpm is not asked in place of a dpkg that hangs', (tester) async {
+    final s = InstallService(
+      os: 'linux',
+      run: (exe, args, {environment}) => exe == 'rpm'
+          ? Future.value(_result(0, 'other\t1\n'))
+          : Completer<ProcessResult>().future,
+    );
+    final listed = s.listPrograms();
+    await tester.pump(toolTimeout);
+    expect(await listed, isEmpty);
+  });
+
+  testWidgets('reading an archive gets the time of a tool, not of '
+      'unpacking', (tester) async {
+    final s = InstallService(
+      os: 'windows',
+      run: (_, _, {environment}) => Completer<ProcessResult>().future,
+    );
+    Object? failure;
+    unawaited(s.hasProgram('a.zip').then((_) {}, onError: (e) => failure = e));
+    await tester.pump(toolTimeout);
+    expect(failure, isA<InstallFailure>());
+  });
+
+  testWidgets('unpacking gets longer than other tools, but ends', (
+    tester,
+  ) async {
+    var unpacking = false;
+    final s = InstallService(
+      os: 'windows',
+      run: (_, _, {environment}) {
+        unpacking = true;
+        return Completer<ProcessResult>().future;
+      },
+    );
+    s.start(portable(download('a.zip')));
+    await pumpUntil(tester, () => unpacking);
+
+    await tester.pump(toolTimeout);
+    expect(s.of('a')!.status, InstallStatus.running);
+    await tester.pump(const Duration(minutes: 30));
+    await pumpUntil(tester, () => s.of('a')!.status == InstallStatus.failed);
+    expect(s.of('a')!.failure!.reason, isNot(contains('tar')));
+  });
+
+  testWidgets('a list that came late does not make everything look '
+      'new', (tester) async {
+    InstalledApp? installed;
+    var asked = 0;
+    final s = InstallService(
+      os: 'linux',
+      run: (exe, args, {environment}) => exe != 'dpkg-query'
+          ? Future.value(_result(0))
+          : asked++ == 0
+          ? Completer<ProcessResult>().future
+          : Future.value(_result(0, 'ii \tfoo\t1\n')),
+    )..onInstalled = (_, a) => installed = a;
+
+    s.start(request(download('a.deb'), type: InstallerType.deb));
+    await tester.pump(toolTimeout);
+    await tester.pump();
+    expect(s.of('a')!.status, InstallStatus.unsure);
+    expect(installed, isNull);
   });
 
   group('reconcile', () {
@@ -332,6 +458,28 @@ void main() {
     ]);
     expect(withoutSharedFolder(['a/b.exe', 'c.exe']), ['a/b.exe', 'c.exe']);
     expect(withoutSharedFolder(['b.exe']), ['b.exe']);
+  });
+
+  test('an entry that leaves the app folder is never offered', () {
+    const bad = [
+      '../../x.exe',
+      'foo/../../x.exe',
+      r'foo\..\..\x.exe',
+      '/usr/bin/x.exe',
+      r'\\server\share\x.exe',
+      r'C:\Windows\x.exe',
+      'C:x.exe',
+    ];
+    // They don't hide the wrapping folder of the rest either.
+    expect(withoutSharedFolder([...bad, 'foo/a.exe', 'foo/b.dll']), [
+      'a.exe',
+      'b.dll',
+    ]);
+    String line(String name) => '-rwxr-xr-x me/me 9 2026-01-01 10:00 $name';
+    expect(programsInListing([...bad, 'foo/a', 'foo/b'].map(line).join('\n')), [
+      'a',
+      'b',
+    ]);
   });
 
   test('a checksum matches, differs, or is not known', () async {
@@ -489,30 +637,253 @@ void main() {
       expect(kept, {'v1'});
     });
 
-    test('a copy that fails half way takes its new files back', () async {
-      s.start(portable(await archive('a', {'bin/foo.exe': 'one'}), tag: 'v1'));
-      await finished(s, 'a');
-      s.dismiss('a');
-      // Read-only, so the second file of the update cannot be written.
-      final locked = p.join(app(), 'bin', 'foo.exe');
-      await Process.run('attrib', ['+R', locked]);
-      addTearDown(() => Process.run('attrib', ['-R', locked]));
+    /// Version v1 in place, with [files] in its app folder.
+    InstalledApp v1(Map<String, String> files) {
+      for (final MapEntry(:key, :value) in files.entries) {
+        File(p.join(app(), key))
+          ..createSync(recursive: true)
+          ..writeAsStringSync(value);
+      }
+      return InstalledApp(kind: AppKind.portable, version: 'v1', folder: app());
+    }
 
+    String backup(String file) =>
+        p.join(dir.path, 'project', backupFolder, 'v1', file);
+
+    Set<String> backups() => {
+      for (final e in Directory(
+        p.join(dir.path, 'project', backupFolder),
+      ).listSync())
+        p.basename(e.path),
+    };
+
+    /// Installs [files] over [old] while the file at [held] is locked from
+    /// the moment the copying starts, so the copy fails there.
+    Future<void> failing(
+      Map<String, String> files, {
+      required InstalledApp old,
+      required String held,
+      String tag = 'v2',
+    }) async {
+      RandomAccessFile? lock;
+      void hold() {
+        if (s.of('a')?.step != 'Copying the new files') return;
+        lock ??= File(held).openSync()..lockSync(FileLock.exclusive);
+      }
+
+      s.addListener(hold);
       s.start(
         portable(
-          await archive('b', {'a-new.dll': 'new', 'bin/foo.exe': 'two'}),
-          previous: installed,
+          await archive('b', files),
+          tag: tag,
+          previous: old,
+          executable: null,
         ),
       );
       await finished(s, 'a');
-      await Process.run('attrib', [
-        '-R',
-        p.join(dir.path, 'project', backupFolder, 'v1', 'bin', 'foo.exe'),
-      ]);
-
+      s.removeListener(hold);
+      lock!.closeSync();
       expect(s.of('a')!.status, InstallStatus.failed);
-      expect(File(p.join(app(), 'a-new.dll')).existsSync(), isFalse);
-      expect(File(locked).readAsStringSync(), 'one');
+      s.dismiss('a');
+    }
+
+    String staged(String file) =>
+        p.join(dir.path, 'project', '.repo-updater-staging', 'wrapped', file);
+
+    test('a copy left from an earlier update is made again', () async {
+      for (final version in ['v1', null]) {
+        final name = version ?? 'older';
+        v1({'bin/foo.exe': 'one', 'save': 'new'});
+        File(p.join(dir.path, 'project', backupFolder, name, 'save'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('old');
+
+        s.start(
+          portable(
+            await archive('b', {'bin/foo.exe': 'two'}),
+            previous: version == null
+                ? null
+                : InstalledApp(kind: AppKind.portable, version: version),
+          ),
+        );
+        await finished(s, 'a');
+        s.dismiss('a');
+
+        expect(backups(), {name});
+        expect(
+          File(
+            p.join(dir.path, 'project', backupFolder, name, 'save'),
+          ).readAsStringSync(),
+          'new',
+        );
+      }
+    });
+
+    test('the only whole copy stays until a try succeeds', () async {
+      // An update to v2, and v1 installed again over itself.
+      for (final tag in ['v2', 'v1']) {
+        final old = v1({'bin/foo.exe': 'one', 'b.dll': 'one', 'save': 'old'});
+        final files = {'bin/foo.exe': 'two'};
+        final exe = p.join(app(), 'bin', 'foo.exe');
+
+        // Held, so it can't be put back either: the app may be half new.
+        await failing(files, old: old, held: exe, tag: tag);
+        File(p.join(app(), 'b.dll')).writeAsStringSync('half new');
+        File(p.join(app(), 'save')).writeAsStringSync('new');
+        // This one is taken back in full, which mends nothing from before.
+        await failing(
+          files,
+          old: old,
+          held: staged(p.join('bin', 'foo.exe')),
+          tag: tag,
+        );
+        expect(File(exe).readAsStringSync(), 'one');
+        expect(File(p.join(app(), 'save')).readAsStringSync(), 'new');
+
+        // Another version name changes nothing about which copy is whole.
+        s.start(portable(await archive('b', files), tag: tag));
+        await finished(s, 'a');
+        s.dismiss('a');
+
+        expect(File(backup('bin/foo.exe')).readAsStringSync(), 'one');
+        expect(File(backup('b.dll')).readAsStringSync(), 'one');
+        expect(backups(), {'v1'}, reason: 'nothing marks it as needed now');
+        expect(File(exe).readAsStringSync(), 'two');
+      }
+    }, testOn: 'windows');
+
+    test('a failed try that was undone leaves the last backup', () async {
+      final old = v1({'bin/foo.exe': 'one'});
+      File(
+        p.join(dir.path, 'project', backupFolder, 'v0', 'foo'),
+      ).createSync(recursive: true);
+
+      await failing(
+        {'bin/foo.exe': 'two'},
+        old: old,
+        held: staged(p.join('bin', 'foo.exe')),
+      );
+
+      expect(backups(), {'v0'});
+    }, testOn: 'windows');
+
+    test('a backup cut short is made again, not trusted', () async {
+      final old = v1({'bin/foo.exe': 'one', 'z.dll': 'z'});
+      File(backup('bin/foo.exe')).createSync(recursive: true);
+      final root = p.join(dir.path, 'project', backupFolder);
+      File(p.join(root, 'v1.unfinished')).createSync();
+      File(p.join(root, 'v0.unfinished')).createSync();
+
+      s.start(
+        portable(await archive('b', {'bin/foo.exe': 'two'}), previous: old),
+      );
+      await finished(s, 'a');
+
+      expect(File(backup('bin/foo.exe')).readAsStringSync(), 'one');
+      expect(File(backup('z.dll')).existsSync(), isTrue);
+      expect(backups(), {'v1'});
+    });
+
+    test('a failed copy takes back all it did and nothing else', () async {
+      // The folder comes before what is in it, whatever order a disk lists.
+      final old = v1({'part': 'one', 'save': 'mine'});
+
+      await failing(
+        {'part/new/foo.exe': 'two', 'readme.txt': 'new'},
+        old: old,
+        held: staged(p.join('part', 'new', 'foo.exe')),
+      );
+
+      expect(File(p.join(app(), 'part')).readAsStringSync(), 'one');
+      expect(File(p.join(app(), 'save')).readAsStringSync(), 'mine');
+      expect(File(p.join(app(), 'readme.txt')).existsSync(), isFalse);
+    }, testOn: 'windows');
+
+    test('leftovers that are held do not undo a finished install', () async {
+      final link = File(p.join(dir.path, 'Foo.lnk'))..createSync();
+      final held = [link.openSync()];
+      addTearDown(() {
+        for (final f in held) {
+          f.closeSync();
+        }
+      });
+      final windows = InstallService(
+        os: 'windows',
+        run: (exe, args, {environment}) async {
+          if (args.first == '-xf') {
+            // As an antivirus holds a file it has just seen unpacked.
+            final foo = File(p.join(args.last, 'foo.exe'))..createSync();
+            File(p.join(args.last, 'b.dll')).createSync();
+            held.add(foo.openSync());
+          }
+          return _result(0);
+        },
+      )..onInstalled = (_, a) => installed = a;
+
+      windows.start(
+        request(
+          download('a.zip'),
+          executable: 'foo.exe',
+          previous: InstalledApp(
+            kind: AppKind.portable,
+            version: 'v1',
+            shortcuts: [link.path],
+          ),
+        ),
+      );
+      await finished(windows, 'a');
+
+      expect(windows.of('a')!.failure, isNull);
+      expect(windows.of('a')!.warning, contains('shortcut'));
+      expect(installed!.version, 'v2');
+    }, testOn: 'windows');
+
+    test('no PowerShell means no shortcut, not a failed install', () async {
+      final windows = InstallService(
+        os: 'windows',
+        run: system((_, environment) async {
+          if (environment?['RU_NAME'] == null) return _result(0);
+          throw const ProcessException('powershell', []);
+        }),
+      )..onInstalled = (_, a) => installed = a;
+
+      windows.start(portable(await archive('a', {'bin/foo.exe': 'one'})));
+      await finished(windows, 'a');
+
+      expect(windows.of('a')!.failure, isNull);
+      expect(windows.of('a')!.warning, contains('shortcut'));
+      expect(installed!.version, 'v2');
+    });
+
+    test('an old shortcut that cannot be removed is a note', () async {
+      final link = File(p.join(dir.path, 'Foo.lnk'))..createSync();
+      final held = link.openSync();
+      addTearDown(held.closeSync);
+      final windows = InstallService(
+        os: 'windows',
+        run: system(
+          (_, environment) async =>
+              _result(0, environment?['RU_NAME'] == null ? '' : 'new.lnk'),
+        ),
+      )..onInstalled = (_, a) => installed = a;
+
+      windows.start(
+        portable(
+          await archive('a', {'bin/foo.exe': 'one'}),
+          previous: InstalledApp(
+            kind: AppKind.portable,
+            version: 'v1',
+            shortcuts: [link.path],
+          ),
+        ),
+      );
+      await finished(windows, 'a');
+
+      expect(windows.of('a')!.failure, isNull);
+      expect(windows.of('a')!.warning, contains('old shortcut'));
+      expect(installed!.version, 'v2');
+      expect(installed!.shortcuts, ['new.lnk']);
+      // Only Windows keeps an open file from being deleted.
     }, testOn: 'windows');
 
     test('a shortcut that cannot be made is said, not hidden', () async {
@@ -556,6 +927,34 @@ void main() {
       expect(File(p.join(app(), 'bin', 'foo.exe')).readAsStringSync(), 'one');
     });
 
+    test('a program that is not where the list had it fails', () async {
+      final old = v1({'prog.exe': 'one'});
+      final windows = InstallService(
+        os: 'windows',
+        run: (_, args, {environment}) async {
+          if (args.first == '-tf') {
+            return _result(0, 'app/prog.exe\n/other/y\n');
+          }
+          if (args.first == '-xf') {
+            // tar drops the leading slash, so there are two folders on top.
+            for (final file in ['app/prog.exe', 'other/y']) {
+              File(p.join(args.last, file)).createSync(recursive: true);
+            }
+          }
+          return _result(0);
+        },
+      );
+      final file = download('a.zip');
+      final program = (await windows.inspect(file)).executables.single;
+
+      windows.start(portable(file, previous: old, executable: program));
+      await finished(windows, 'a');
+
+      expect(windows.of('a')!.failure?.reason, contains('program is missing'));
+      expect(File(p.join(app(), 'prog.exe')).readAsStringSync(), 'one');
+      expect(Directory(p.join(app(), 'app')).existsSync(), isFalse);
+    });
+
     test('a running app is never touched', () async {
       final file = await archive('a', {'bin/foo.exe': 'one'});
       s.start(portable(file));
@@ -575,6 +974,18 @@ void main() {
       expect(File(p.join(app(), 'bin', 'foo.exe')).readAsStringSync(), 'one');
     });
 
+    test('a failed look for running programs says it cannot tell', () async {
+      InstallService answering(int code, String out) => InstallService(
+        os: 'windows',
+        run: (_, _, {environment}) async => _result(code, out),
+      );
+      final folder = p.join(dir.path, 'app');
+      final inside = p.join(folder, 'a.exe');
+
+      expect(await answering(1, '').isRunningFrom(folder), isNull);
+      expect(await answering(1, inside).isRunningFrom(folder), isTrue);
+    });
+
     test('another app in a similar folder does not count as running', () async {
       final windows = InstallService(
         os: 'windows',
@@ -586,99 +997,143 @@ void main() {
     });
   });
 
-  group('links in an archive', () {
-    late Directory target;
+  group(
+    'links in an archive',
+    () {
+      late Directory target;
 
-    setUp(() => target = Directory(p.join(dir.path, 'target'))..createSync());
+      setUp(() => target = Directory(p.join(dir.path, 'target'))..createSync());
 
-    /// Unpacks whatever [fill] puts in the staging folder.
-    InstallService unpacking(void Function(String root) fill, {String? os}) =>
-        InstallService(
-          os: os ?? 'linux',
-          home: dir.path,
-          run: (exe, args, {environment}) async {
-            if (args.first == '-xf') fill(args.last);
-            return _result(0);
-          },
+      /// Unpacks whatever [fill] puts in the staging folder.
+      InstallService unpacking(void Function(String root) fill, {String? os}) =>
+          InstallService(
+            os: os ?? 'linux',
+            home: dir.path,
+            run: (exe, args, {environment}) async {
+              if (args.first == '-xf') fill(args.last);
+              return _result(0);
+            },
+          );
+
+      Future<void> install(InstallService s, String tag) async {
+        s.start(
+          portable(p.join(dir.path, 'a.tar.gz'), tag: tag, executable: null),
         );
+        await finished(s, 'a');
+        expect(s.of('a')!.failure, isNull);
+        expect(s.of('a')!.status, InstallStatus.done);
+        s.dismiss('a');
+      }
 
-    Future<void> install(InstallService s, String tag) async {
-      s.start(portable(p.join(dir.path, 'a.tar.gz'), tag: tag));
-      await finished(s, 'a');
-      expect(s.of('a')!.failure, isNull);
-      expect(s.of('a')!.status, InstallStatus.done);
-      s.dismiss('a');
-    }
+      String installed(String name) =>
+          p.join(dir.path, 'project', appFolder, name);
 
-    String installed(String name) =>
-        p.join(dir.path, 'project', appFolder, name);
+      test('survive the install and an update', () async {
+        final s = unpacking((root) {
+          Link(p.join(root, 'current')).createSync(target.path);
+        });
 
-    test('survive the install and an update', () async {
-      final s = unpacking((root) {
-        Link(p.join(root, 'current')).createSync(target.path);
+        await install(s, 'v1');
+        await install(s, 'v2');
+
+        expect(Link(installed('current')).targetSync(), target.path);
       });
 
-      await install(s, 'v1');
-      await install(s, 'v2');
+      test('replace a file or folder of the same name', () async {
+        var first = true;
+        final s = unpacking((root) {
+          if (first) {
+            File(p.join(root, 'a')).writeAsStringSync('file');
+            File(p.join(root, 'b', 'c')).createSync(recursive: true);
+          } else {
+            Link(p.join(root, 'a')).createSync(target.path);
+            Link(p.join(root, 'b')).createSync(target.path);
+          }
+        });
 
-      expect(Link(installed('current')).targetSync(), target.path);
-    });
+        await install(s, 'v1');
+        first = false;
+        await install(s, 'v2');
 
-    test('replace a file or folder of the same name', () async {
-      var first = true;
-      final s = unpacking((root) {
-        if (first) {
-          File(p.join(root, 'a')).writeAsStringSync('file');
-          File(p.join(root, 'b', 'c')).createSync(recursive: true);
-        } else {
-          Link(p.join(root, 'a')).createSync(target.path);
-          Link(p.join(root, 'b')).createSync(target.path);
-        }
+        expect(Link(installed('a')).existsSync(), isTrue);
+        expect(Link(installed('b')).existsSync(), isTrue);
       });
 
-      await install(s, 'v1');
-      first = false;
-      await install(s, 'v2');
+      test('are not written through when a real file replaces them', () async {
+        var first = true;
+        final outside = File(p.join(target.path, 'x'))
+          ..writeAsStringSync('safe');
+        final s = unpacking((root) {
+          // A second entry, so `dir` isn't taken for a wrapping folder.
+          File(p.join(root, 'keep')).writeAsStringSync('');
+          if (first) {
+            Link(p.join(root, 'dir')).createSync(target.path);
+          } else {
+            File(p.join(root, 'dir', 'x'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('new');
+          }
+        });
 
-      expect(Link(installed('a')).existsSync(), isTrue);
-      expect(Link(installed('b')).existsSync(), isTrue);
-    });
+        await install(s, 'v1');
+        first = false;
+        await install(s, 'v2');
 
-    test('are not written through when a real file replaces them', () async {
-      var first = true;
-      final outside = File(p.join(target.path, 'x'))..writeAsStringSync('safe');
-      final s = unpacking((root) {
-        // A second entry, so `dir` isn't taken for a wrapping folder.
-        File(p.join(root, 'keep')).writeAsStringSync('');
-        if (first) {
-          Link(p.join(root, 'dir')).createSync(target.path);
-        } else {
-          File(p.join(root, 'dir', 'x'))
-            ..createSync(recursive: true)
-            ..writeAsStringSync('new');
-        }
+        expect(outside.readAsStringSync(), 'safe');
+        expect(File(p.join(installed('dir'), 'x')).readAsStringSync(), 'new');
       });
 
-      await install(s, 'v1');
-      first = false;
-      await install(s, 'v2');
+      test(
+        'never make a program outside the app folder count as the app',
+        () async {
+          File(p.join(dir.path, 'project', 'x')).createSync(recursive: true);
+          File(p.join(target.path, 'x')).createSync();
+          final chmods = <String>[];
+          for (final program in ['../x', 'run', 'dir/x', 'own', 'own-link']) {
+            InstalledApp? made;
+            final s = InstallService(
+              os: 'linux',
+              home: dir.path,
+              run: (exe, args, {environment}) async {
+                if (exe == 'chmod') chmods.add(args.last);
+                if (args.first == '-xf') {
+                  Link(
+                    p.join(args.last, 'run'),
+                  ).createSync(p.join(target.path, 'x'));
+                  Link(p.join(args.last, 'dir')).createSync(target.path);
+                  File(p.join(args.last, 'own')).createSync();
+                  Link(p.join(args.last, 'own-link')).createSync('own');
+                }
+                return _result(0);
+              },
+            )..onInstalled = (_, a) => made = a;
+            s.start(
+              request(download('a.tar.gz'), tag: 'v1', executable: program),
+            );
+            await finished(s, 'a');
 
-      expect(outside.readAsStringSync(), 'safe');
-      expect(File(p.join(installed('dir'), 'x')).readAsStringSync(), 'new');
-    });
+            expect(s.of('a')!.status, InstallStatus.done);
+            final inside = program.startsWith('own');
+            expect(made!.executable, inside ? installed(program) : isNull);
+          }
+          expect(chmods.where((c) => p.basename(c) == 'x'), isEmpty);
+        },
+      );
 
-    test('are skipped on Windows, as making one needs a privilege', () async {
-      final s = unpacking((root) {
-        File(p.join(root, 'foo.exe')).writeAsStringSync('one');
-        Link(p.join(root, 'current')).createSync(target.path);
-      }, os: 'windows');
+      test('are skipped on Windows, as making one needs a privilege', () async {
+        final s = unpacking((root) {
+          File(p.join(root, 'foo.exe')).writeAsStringSync('one');
+          Link(p.join(root, 'current')).createSync(target.path);
+        }, os: 'windows');
 
-      await install(s, 'v1');
+        await install(s, 'v1');
 
-      expect(File(installed('foo.exe')).existsSync(), isTrue);
-      expect(Link(installed('current')).existsSync(), isFalse);
-    });
-  });
+        expect(File(installed('foo.exe')).existsSync(), isTrue);
+        expect(Link(installed('current')).existsSync(), isFalse);
+      });
+    },
+    skip: _canLink() ? null : 'this system does not allow making links',
+  );
 
   test(
     'an unattended Windows update drops a shortcut it cannot rewrite',
@@ -698,15 +1153,8 @@ void main() {
       )..onInstalled = (_, a) => installed = a;
 
       s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: (File(
-            p.join(dir.path, 'foo.exe'),
-          )..writeAsStringSync('x')).path,
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.portable,
+        request(
+          download('foo.exe'),
           executable: 'foo.exe',
           desktop: true,
           keepShortcuts: true,
@@ -745,18 +1193,8 @@ void main() {
           },
         );
 
-    String download(String name) =>
-        (File(p.join(dir.path, name))..writeAsStringSync('x')).path;
-
-    InstallRequest package(String file, InstallerType type) => InstallRequest(
-      projectId: 'a',
-      projectName: 'Foo',
-      file: file,
-      tag: 'v2',
-      folder: dir.path,
-      kind: AppKind.installer,
-      type: type,
-    );
+    InstallRequest package(String file, InstallerType type) =>
+        request(file, type: type);
 
     test('a listing gives its programs, not libraries or links', () {
       expect(
@@ -806,13 +1244,8 @@ void main() {
         ..onInstalled = (_, a) => installed = a;
 
       s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: download('Foo.AppImage'),
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.portable,
+        request(
+          download('Foo.AppImage'),
           executable: 'Foo.AppImage',
           desktop: true,
         ),
@@ -830,13 +1263,8 @@ void main() {
       );
     });
 
-    InstallRequest image({bool desktop = true}) => InstallRequest(
-      projectId: 'a',
-      projectName: 'Foo',
-      file: download('Foo.AppImage'),
-      tag: 'v2',
-      folder: p.join(dir.path, 'project'),
-      kind: AppKind.portable,
+    InstallRequest image({bool desktop = true}) => request(
+      download('Foo.AppImage'),
       executable: 'Foo.AppImage',
       desktop: desktop,
     );
@@ -890,6 +1318,31 @@ void main() {
       expect(installed!.shortcuts, isEmpty);
     });
 
+    test('a failed step after the copy is a note, not a failure', () async {
+      final homeIsAFile = download('home-file');
+      for (final (home, chmod, note) in [
+        (home, () => _result(1), 'runnable'),
+        (home, () => throw const ProcessException('chmod', []), 'runnable'),
+        (homeIsAFile, () => _result(0), 'shortcut'),
+      ]) {
+        InstalledApp? installed;
+        final s = InstallService(
+          os: 'linux',
+          home: home,
+          run: (exe, args, {environment}) async =>
+              exe == 'chmod' ? chmod() : _result(0),
+        )..onInstalled = (_, a) => installed = a;
+
+        s.start(image());
+        await finished(s, 'a');
+
+        expect(s.of('a')!.failure, isNull);
+        expect(s.of('a')!.warning, contains(note));
+        expect(installed!.version, 'v2');
+        expect(installed!.executable, isNotNull);
+      }
+    });
+
     test('an AppImage with a new name replaces the old one', () async {
       final folder = p.join(dir.path, 'project', appFolder);
       final old = File(p.join(folder, 'Foo-1.1.AppImage'))
@@ -900,13 +1353,8 @@ void main() {
         ..onInstalled = (_, a) => installed = a;
 
       s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: download('Foo-1.2.AppImage'),
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.portable,
+        request(
+          download('Foo-1.2.AppImage'),
           executable: 'Foo-1.2.AppImage',
           previous: InstalledApp(
             kind: AppKind.portable,
@@ -930,13 +1378,8 @@ void main() {
       final s = linux((_) async => _result(0));
 
       s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: download('foo.AppImage'),
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.portable,
+        request(
+          download('foo.AppImage'),
           executable: 'foo.AppImage',
           previous: InstalledApp(
             kind: AppKind.portable,
@@ -964,13 +1407,8 @@ void main() {
         final desktop = p.join(home, 'Desktop', 'foo.desktop');
 
         s.start(
-          InstallRequest(
-            projectId: 'a',
-            projectName: 'Foo',
-            file: download('Foo.AppImage'),
-            tag: 'v2',
-            folder: p.join(dir.path, 'project'),
-            kind: AppKind.portable,
+          request(
+            download('Foo.AppImage'),
             executable: 'Foo.AppImage',
             desktop: true,
             keepShortcuts: true,
@@ -991,22 +1429,12 @@ void main() {
       },
     );
 
-    test('an archive with no such program records none', () async {
+    test('an archive with no program records none', () async {
       InstalledApp? installed;
       final s = linux((_) async => _result(0))
         ..onInstalled = (_, a) => installed = a;
 
-      s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: download('a.tar.gz'),
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.portable,
-          executable: 'a.tar.gz',
-        ),
-      );
+      s.start(request(download('a.tar.gz')));
       await finished(s, 'a');
 
       expect(installed!.executable, isNull);
@@ -1046,6 +1474,27 @@ void main() {
             file,
           ]),
         ),
+      );
+    });
+
+    test('a package that brings others along is asked about', () async {
+      InstalledApp? installed;
+      var ran = false;
+      final s = linux((c) async {
+        ran = ran || c.first == 'pkexec';
+        return _result(
+          0,
+          ran && c.first == 'dpkg-query' ? 'ii \tlibbar\t1\nii \tfoo\t2\n' : '',
+        );
+      })..onInstalled = (_, a) => installed = a;
+
+      s.start(package(download('a.deb'), InstallerType.deb));
+      await finished(s, 'a');
+
+      expect(installed!.systemName, isNull);
+      expect(
+        [for (final c in installed!.candidates) c.name],
+        ['foo', 'libbar'],
       );
     });
 
@@ -1149,6 +1598,7 @@ void main() {
       bool hasApp = true,
       int copyCode = 0,
       int detachCode = 0,
+      Set<String> missing = const {},
       String programs = '',
       String listing = 'Foo.app/\nFoo.app/Contents/Info.plist\n',
     }) => InstallService(
@@ -1156,6 +1606,9 @@ void main() {
       applications: applications,
       run: (exe, args, {environment}) async {
         calls.add([exe, ...args]);
+        if (missing.contains(exe) || missing.contains(args.first)) {
+          throw ProcessException(exe, args);
+        }
         switch (exe) {
           case 'ps':
             return _result(0, running);
@@ -1186,26 +1639,21 @@ void main() {
       },
     );
 
-    String download(String name) =>
-        (File(p.join(dir.path, name))..writeAsStringSync('x')).path;
-
-    InstallRequest request(String file, InstallerType type, {String? folder}) =>
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: file,
-          tag: 'v2',
-          folder: p.join(dir.path, 'project'),
-          kind: AppKind.installer,
-          type: type,
-          previous: folder == null
-              ? null
-              : InstalledApp(
-                  kind: AppKind.installer,
-                  version: 'v1',
-                  folder: folder,
-                ),
-        );
+    InstallRequest macRequest(
+      String file,
+      InstallerType type, {
+      String? folder,
+    }) => request(
+      file,
+      type: type,
+      previous: folder == null
+          ? null
+          : InstalledApp(
+              kind: AppKind.installer,
+              version: 'v1',
+              folder: folder,
+            ),
+    );
 
     test('each type is told apart, and none run silently', () async {
       final s = mac();
@@ -1231,7 +1679,7 @@ void main() {
       final s = mac();
       final file = download('a.pkg');
 
-      s.start(request(file, InstallerType.pkg));
+      s.start(macRequest(file, InstallerType.pkg));
       await until(() => s.of('a')!.status == InstallStatus.unsure);
 
       expect(calls, anyElement(equals(['open', '-W', file])));
@@ -1244,7 +1692,7 @@ void main() {
             '{"SPApplicationsDataType":[{"_name":"Foo","version":"1.0"}]}',
       )..onInstalled = (_, a) => installed = a;
 
-      s.start(request(download('a.pkg'), InstallerType.pkg, folder: 'x'));
+      s.start(macRequest(download('a.pkg'), InstallerType.pkg, folder: 'x'));
       await until(() => s.of('a')!.status == InstallStatus.unsure);
 
       expect(s.of('a')!.status, InstallStatus.unsure);
@@ -1258,7 +1706,9 @@ void main() {
       final old = File(p.join(target, 'Contents', 'old'))
         ..createSync(recursive: true);
 
-      s.start(request(download('a.dmg'), InstallerType.macApp, folder: target));
+      s.start(
+        macRequest(download('a.dmg'), InstallerType.macApp, folder: target),
+      );
       await finished(s, 'a');
 
       expect(s.of('a')!.status, InstallStatus.done);
@@ -1283,7 +1733,9 @@ void main() {
       final old = File(p.join(target, 'Contents', 'old'))
         ..createSync(recursive: true);
 
-      s.start(request(download('a.dmg'), InstallerType.macApp, folder: target));
+      s.start(
+        macRequest(download('a.dmg'), InstallerType.macApp, folder: target),
+      );
       await finished(s, 'a');
 
       expect(s.of('a')!.failure!.reason, contains('Applications'));
@@ -1296,7 +1748,7 @@ void main() {
       final other = File(p.join(applications, 'Foo.app', 'Contents', 'old'))
         ..createSync(recursive: true);
 
-      s.start(request(download('a.dmg'), InstallerType.macApp));
+      s.start(macRequest(download('a.dmg'), InstallerType.macApp));
       await finished(s, 'a');
 
       expect(s.of('a')!.failure!.reason, contains('already in Applications'));
@@ -1311,7 +1763,9 @@ void main() {
         p.join('$target.old', 'Contents', 'old'),
       ).createSync(recursive: true);
 
-      s.start(request(download('a.dmg'), InstallerType.macApp, folder: target));
+      s.start(
+        macRequest(download('a.dmg'), InstallerType.macApp, folder: target),
+      );
       await finished(s, 'a');
 
       expect(File(p.join(target, 'Contents', 'old')).existsSync(), isTrue);
@@ -1321,7 +1775,9 @@ void main() {
       final s = mac(detachCode: 1);
       final target = p.join(applications, 'Foo.app');
 
-      s.start(request(download('a.dmg'), InstallerType.macApp, folder: target));
+      s.start(
+        macRequest(download('a.dmg'), InstallerType.macApp, folder: target),
+      );
       await finished(s, 'a');
 
       expect(s.of('a')!.status, InstallStatus.done);
@@ -1332,11 +1788,24 @@ void main() {
       );
     });
 
+    test('a tool that is gone after the copy fails nothing', () async {
+      InstalledApp? installed;
+      final s = mac(missing: {'defaults', 'detach'})
+        ..onInstalled = (_, a) => installed = a;
+
+      s.start(macRequest(download('a.dmg'), InstallerType.macApp));
+      await finished(s, 'a');
+
+      expect(s.of('a')!.failure, isNull);
+      expect(installed!.version, 'v2');
+      expect(installed!.systemVersion, isEmpty);
+    });
+
     test('a running app is never replaced', () async {
       final target = p.join(applications, 'Foo.app');
       final s = mac(running: '${p.join(target, 'Contents', 'MacOS', 'Foo')}\n');
 
-      s.start(request(download('a.dmg'), InstallerType.macApp));
+      s.start(macRequest(download('a.dmg'), InstallerType.macApp));
       await finished(s, 'a');
 
       expect(s.of('a')!.failure!.reason, 'Close Foo to continue.');
@@ -1345,7 +1814,7 @@ void main() {
     test('a dmg with no app in it says so', () async {
       final s = mac(hasApp: false);
 
-      s.start(request(download('a.dmg'), InstallerType.macApp));
+      s.start(macRequest(download('a.dmg'), InstallerType.macApp));
       await finished(s, 'a');
 
       expect(s.of('a')!.failure!.reason, contains('no app'));
@@ -1379,18 +1848,7 @@ void main() {
           },
         );
 
-    String download(String name) =>
-        (File(p.join(dir.path, name))..writeAsStringSync('x')).path;
-
-    InstallRequest apk() => InstallRequest(
-      projectId: 'a',
-      projectName: 'Foo',
-      file: download('a.apk'),
-      tag: 'v2',
-      folder: dir.path,
-      kind: AppKind.installer,
-      type: InstallerType.apk,
-    );
+    InstallRequest apk() => request(download('a.apk'), type: InstallerType.apk);
 
     Future<void> asked(InstallService s) =>
         until(() => s.of('a')!.status == InstallStatus.unsure);
@@ -1465,17 +1923,17 @@ void main() {
   });
 
   group('installers', () {
-    InstallRequest installer({String id = 'a', bool silent = false}) =>
-        InstallRequest(
-          projectId: id,
-          projectName: 'Foo',
-          file: p.join(dir.path, 'foo-setup.exe'),
-          tag: 'v2',
-          folder: dir.path,
-          kind: AppKind.installer,
-          type: InstallerType.inno,
-          silent: silent,
-        );
+    InstallRequest installer({
+      String id = 'a',
+      bool silent = false,
+      InstalledApp? previous,
+    }) => request(
+      p.join(dir.path, 'foo-setup.exe'),
+      id: id,
+      type: InstallerType.inno,
+      silent: silent,
+      previous: previous,
+    );
 
     const entry = 'HKEY_LOCAL\n    DisplayName    REG_SZ    ';
 
@@ -1499,6 +1957,271 @@ void main() {
 
       expect(installed!.systemName, 'Totally Different');
       expect(installed!.version, 'v2');
+    });
+
+    /// What an install records when the installer turns the list [before]
+    /// into [after], each a program's name and version.
+    Future<InstalledApp?> linking(
+      List<(String, String)> before,
+      List<(String, String)> after, {
+      InstalledApp? previous,
+    }) async {
+      var ran = false;
+      InstalledApp? installed;
+      final s = InstallService(
+        os: 'windows',
+        run: (exe, args, {environment}) async {
+          if (environment?['RU_FILE'] != null) ran = true;
+          if (!exe.endsWith('reg.exe') || !args[1].startsWith('HKCU')) {
+            return _result(0);
+          }
+          return _result(
+            0,
+            [
+              for (final (name, version) in ran ? after : before)
+                '$entry$name\n    DisplayVersion    REG_SZ    $version\n'
+                    '    InstallLocation    REG_SZ    C:\\$name\n',
+            ].join(),
+          );
+        },
+      )..onInstalled = (_, a) => installed = a;
+      s.start(installer(previous: previous));
+      await finished(s, 'a');
+      return installed;
+    }
+
+    test('several changed programs link none and are kept to ask', () async {
+      final app = await linking(
+        [('Runtime', '14.3')],
+        // One program can be listed twice, which makes it no less one.
+        [('Runtime', '14.4'), ('Foo', '2'), ('Foo', '2')],
+      );
+
+      expect(app!.version, 'v2');
+      expect((app.systemName, app.folder), (null, null));
+      expect(
+        [for (final c in app.candidates) c.label],
+        ['Foo 2', 'Runtime 14.4'],
+        reason: 'the one named like the project comes first',
+      );
+      expect(app.candidates.first.folder, r'C:\Foo');
+    });
+
+    test('one changed program is linked without a question', () async {
+      final app = await linking(
+        [('Runtime', '14.3')],
+        [('Runtime', '14.3'), ('Else', '2'), ('Else', '2')],
+      );
+
+      expect((app!.systemName, app.systemVersion), ('Else', '2'));
+      expect(app.candidates, isEmpty);
+    });
+
+    test('an app linked before is not asked about again', () async {
+      for (final (linked, listed) in [('Foo', 'Foo'), ('Foo 1.0', 'Foo 2.0')]) {
+        final app = await linking(
+          [('Runtime', '14.3'), (linked, '1.0')],
+          [('Runtime', '14.4'), (listed, '2.0')],
+          previous: InstalledApp(
+            kind: AppKind.installer,
+            version: 'v1',
+            systemName: linked,
+          ),
+        );
+
+        expect((app!.systemName, app.systemVersion), (listed, '2.0'));
+        expect(app.candidates, isEmpty);
+      }
+    });
+
+    test('a linked app that did not change keeps its link', () async {
+      final app = await linking(
+        [('Foo App', '1.0'), ('Runtime', '14.3')],
+        [('Foo App', '1.0'), ('Runtime', '14.4')],
+        previous: const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          systemName: 'Foo App',
+          systemVersion: '1.0',
+        ),
+      );
+
+      expect((app!.systemName, app.systemVersion), ('Foo App', '1.0'));
+      expect(app.candidates, isEmpty);
+    });
+
+    test('a linked app that has gone is asked about, not kept', () async {
+      final app = await linking(
+        [('Old', '1')],
+        [('Runtime', '14.4'), ('New', '2')],
+        previous: const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          systemName: 'Old',
+          folder: r'C:\Old',
+        ),
+      );
+
+      expect((app!.systemName, app.folder), (null, null));
+      expect(app.candidates, hasLength(2));
+    });
+
+    test('after Neither no install links or asks', () async {
+      const neither = InstalledApp(
+        kind: AppKind.installer,
+        version: 'v1',
+        candidates: [InstalledProgram(name: 'Runtime', version: '14.2')],
+        unlinked: true,
+      );
+      for (final (after, offered) in [
+        // Two changed, one of them named after the project.
+        ([('Runtime', '14.4'), ('Foo', '2')], ['Foo 2', 'Runtime 14.4']),
+        ([('Runtime', '14.4')], ['Runtime 14.4']),
+        // None changed: what was on offer before still is.
+        ([('Runtime', '14.3')], ['Runtime 14.2']),
+      ]) {
+        final app = await linking(
+          [('Runtime', '14.3')],
+          after,
+          previous: neither,
+        );
+
+        expect((app!.version, app.systemName), ('v2', null));
+        expect(app.unlinked, isTrue);
+        expect([for (final c in app.candidates) c.label], offered);
+      }
+    });
+
+    test('after Neither a program of the same name is not linked', () async {
+      final app = await linking(
+        [('Foo', '1')],
+        [('Foo', '1')],
+        previous: const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          unlinked: true,
+        ),
+      );
+      expect((app!.version, app.systemName), ('v2', null));
+    });
+
+    /// Runs a silent installer that never ends while the system's list turns
+    /// from [before] into [after], until the app gives up on it. The next
+    /// installer in line is refused at once.
+    Future<(InstallService, InstalledApp?)> stuck(
+      WidgetTester tester,
+      Map<String, String> before,
+      Map<String, String> after, {
+      InstalledApp? previous,
+    }) async {
+      var ran = false;
+      InstalledApp? installed;
+      final s = InstallService(
+        os: 'windows',
+        run: (exe, args, {environment}) async {
+          if (environment?['RU_FILE'] != null) {
+            if (ran) return _result(1223);
+            ran = true;
+            return Completer<ProcessResult>().future;
+          }
+          if (!args[1].startsWith('HKCU')) return _result(0);
+          return _result(
+            0,
+            [
+              for (final MapEntry(:key, :value)
+                  in (ran ? after : before).entries)
+                '$entry$key\n    DisplayVersion    REG_SZ    $value\n',
+            ].join(),
+          );
+        },
+      )..onInstalled = (_, a) => installed = a;
+      s.start(installer(silent: true, previous: previous));
+      s.start(installer(id: 'b'));
+      await tester.pump(toolTimeout);
+      expect(s.of('a')!.status, InstallStatus.waiting);
+      expect(s.of('b')!.status, InstallStatus.queued);
+      await tester.pump(const Duration(minutes: 30));
+      await tester.pump();
+      return (s, installed);
+    }
+
+    testWidgets('a stuck silent installer fails and lets the next one run', (
+      tester,
+    ) async {
+      final (s, installed) = await stuck(tester, {}, {});
+      expect(s.of('a')!.failure!.reason, contains("didn't finish"));
+      expect(installed, isNull);
+      expect(s.of('b')!.failure!.reason, 'The install was cancelled.');
+    });
+
+    // An installer that opens its app may wait for it to close.
+    testWidgets('a stuck installer counts once its own app changed', (
+      tester,
+    ) async {
+      for (final linked in [true, false]) {
+        final (_, app) = await stuck(
+          tester,
+          {if (linked) 'Foo': '1', 'Runtime': '1'},
+          {'Foo': '2', 'Runtime': '2'},
+          previous: linked
+              ? const InstalledApp(
+                  kind: AppKind.installer,
+                  version: 'v1',
+                  systemName: 'Foo',
+                )
+              : null,
+        );
+        expect(
+          (app?.version, app?.systemName, app?.systemVersion),
+          ('v2', 'Foo', '2'),
+          reason: 'linked: $linked',
+        );
+      }
+    });
+
+    testWidgets('what else changed while an installer was stuck does not '
+        'count', (tester) async {
+      for (final previous in [
+        null,
+        const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          systemName: 'Foo',
+        ),
+        const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          unlinked: true,
+        ),
+      ]) {
+        for (final others in [
+          {'Runtime': '2'},
+          {'Runtime': '2', 'Browser': '2'},
+        ]) {
+          final (s, installed) = await stuck(
+            tester,
+            {'Foo': '1', 'Runtime': '1', 'Browser': '1'},
+            {'Foo': '1', 'Browser': '1', ...others},
+            previous: previous,
+          );
+          expect(installed, isNull);
+          expect(s.of('a')!.status, InstallStatus.failed);
+        }
+      }
+    });
+
+    testWidgets('an installer with its window open may take any time', (
+      tester,
+    ) async {
+      final s = InstallService(
+        os: 'windows',
+        run: (_, _, {environment}) async => environment?['RU_FILE'] == null
+            ? _result(0)
+            : await Completer<ProcessResult>().future,
+      );
+      s.start(installer());
+      await tester.pump(const Duration(hours: 5));
+      expect(s.of('a')!.status, InstallStatus.waiting);
     });
 
     test('silent adds the switches for its type, only when asked', () async {
@@ -1559,17 +2282,7 @@ void main() {
           run: (exe, _, {environment}) async =>
               exe.endsWith('reg.exe') ? _result(0) : _result(code),
         );
-        s.start(
-          InstallRequest(
-            projectId: 'a',
-            projectName: 'Foo',
-            file: p.join(dir.path, 'foo.exe'),
-            tag: 'v2',
-            folder: dir.path,
-            kind: AppKind.installer,
-            type: type,
-          ),
-        );
+        s.start(request(p.join(dir.path, 'foo.exe'), type: type));
         await finished(s, 'a');
         expect(s.of('a')!.failure!.reason, reason, reason: '$type $code');
       }
@@ -1608,14 +2321,7 @@ void main() {
           },
         );
         s.start(
-          InstallRequest(
-            projectId: 'a',
-            projectName: 'Foo',
-            file: p.join(dir.path, 'foo-setup.exe'),
-            tag: 'v2',
-            folder: dir.path,
-            kind: AppKind.installer,
-            type: InstallerType.inno,
+          installer(
             previous: const InstalledApp(
               kind: AppKind.installer,
               version: 'v1',
@@ -1632,17 +2338,29 @@ void main() {
       skip: Platform.isWindows ? null : 'compares Windows registry paths',
     );
 
-    test('a tool that stops answering fails instead of hanging', () async {
-      final s = InstallService(
-        os: 'windows',
-        timeout: (_, _) => const Duration(milliseconds: 20),
-        run: (exe, _, {environment}) => exe.endsWith('reg.exe')
-            ? Future.value(_result(0))
-            : Completer<ProcessResult>().future,
-      );
-      s.start(installer());
-      await finished(s, 'a');
-      expect(s.of('a')!.failure!.reason, contains('stopped answering'));
+    testWidgets('an installer may wait for its user as long as it '
+        'takes', (tester) async {
+      for (final (os, type) in [
+        ('windows', InstallerType.inno),
+        ('linux', InstallerType.deb),
+        ('macos', InstallerType.pkg),
+      ]) {
+        final user = Completer<ProcessResult>();
+        final s = InstallService(
+          os: os,
+          run: (exe, _, {environment}) =>
+              environment?['RU_FILE'] != null ||
+                  const {'pkexec', 'open'}.contains(exe)
+              ? user.future
+              : Future.value(_result(0)),
+        );
+        s.start(request('foo', type: type));
+        await tester.pump(const Duration(days: 1));
+        expect(s.of('a')!.status, InstallStatus.waiting, reason: os);
+        user.complete(_result(0));
+        await tester.pump();
+        expect(s.of('a')!.status, InstallStatus.unsure, reason: os);
+      }
     });
 
     test('nothing in the system list means asking the user', () async {
@@ -1715,14 +2433,7 @@ void main() {
       )..onInstalled = (_, a) => installed = a;
 
       s.start(
-        InstallRequest(
-          projectId: 'a',
-          projectName: 'Foo',
-          file: p.join(dir.path, 'foo-setup.exe'),
-          tag: 'v2',
-          folder: dir.path,
-          kind: AppKind.installer,
-          type: InstallerType.inno,
+        installer(
           previous: const InstalledApp(
             kind: AppKind.installer,
             version: 'v1',
@@ -1794,6 +2505,7 @@ void main() {
       expect(s.of('b')!.status, InstallStatus.queued);
       expect(started, hasLength(1));
       release.complete();
+      await until(() => s.of('a')!.status == InstallStatus.unsure);
     });
   });
 }

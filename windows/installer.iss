@@ -51,14 +51,30 @@ Root: HKCU; Subkey: "Software\Classes\CLSID\{{6F0C1E0A-3B57-4C3F-9A55-2D1E7B8C4F
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// The library and the saved sign-ins stay unless the user says otherwise. A
-// silent uninstall, as an update may run, keeps them.
+// The app's own folder holds the saved sign-ins and the note of which download
+// folder the user chose. Those are deleted by name, never the whole folder: a
+// library that could not move to the download folder is still in there. A
+// silent uninstall, as an update may run, keeps everything.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Folder: String;
 begin
+  Folder := ExpandConstant('{userappdata}\com.georgeenglezos\{#AppName}');
   if (CurUninstallStep = usPostUninstall) and not UninstallSilent and
-     (SuppressibleMsgBox('Also remove your library and saved sign-ins?',
+     (SuppressibleMsgBox('Also remove your saved sign-ins?' + #13#10#13#10 +
+        'Yes also makes Repo Updater forget which download folder you chose.' + #13#10#13#10 +
+        'Your library is not removed. It is normally the file library.json in your download folder, ' +
+        'which is repo-updater in Documents unless you chose another.',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
-    DelTree(ExpandConstant('{userappdata}\com.georgeenglezos\{#AppName}'), True, True, True);
+  begin
+    DeleteFile(Folder + '\flutter_secure_storage.dat');
+    // With this note the library is in the download folder, and one still here
+    // is an old copy. Renamed, a new install does not take it for the real one.
+    if DeleteFile(Folder + '\library-folder.txt') then
+      RenameFile(Folder + '\library.json', Folder + '\library.json.old');
+    // Only goes when nothing is left in it.
+    RemoveDir(Folder);
+  end;
 end;
 
 [UninstallRun]

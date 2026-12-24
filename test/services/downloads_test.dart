@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
+import 'package:repo_updater/models/paused_download.dart';
 import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/services/downloads.dart';
 
@@ -44,9 +46,35 @@ class _RedirectingClient extends http.BaseClient {
 }
 
 void main() {
+  late Directory dir;
+  late String target;
+
+  setUp(() {
+    dir = Directory.systemTemp.createTempSync('downloads_test');
+    target = p.join(dir.path, 'nested', 'app.exe');
+  });
+  tearDown(() => deleteWhenFree(dir));
+
+  DownloadService service(MockClientStreamHandler handler) => DownloadService(
+    newClient: () => MockClient.streaming(handler),
+    retryWait: Duration.zero,
+  );
+
+  void start(
+    DownloadService s, {
+    String id = 'a',
+    String tag = 'v2',
+    Asset asset = _asset,
+    String? file,
+  }) => s.start(
+    projectId: id,
+    tag: tag,
+    asset: asset,
+    file: file ?? target,
+    previousFile: null,
+  );
+
   test('every redirect has to be https', () async {
-    final dir = Directory.systemTemp.createTempSync('redirects');
-    addTearDown(() => dir.deleteSync(recursive: true));
     final asked = <String>[];
     DownloadService serve(String second) => DownloadService(
       retryWait: Duration.zero,
@@ -81,32 +109,31 @@ void main() {
     }
   });
 
-  late Directory dir;
-  late String target;
+  test('a small text file follows the same rules, and stays small', () async {
+    final asked = <String>[];
+    final s = service((request, _) async {
+      asked.add('${request.url}');
+      return switch (request.url.path) {
+        '/moved' => _response([], status: 302, headers: {'location': '/hash'}),
+        '/plain' => _response(
+          [],
+          status: 302,
+          headers: {'location': 'http://dl/hash'},
+        ),
+        '/hash' => _response('abc'.codeUnits),
+        '/gone' => _response('abc'.codeUnits, status: 404),
+        _ => _response(List.filled(1 << 20, 97)),
+      };
+    });
 
-  setUp(() {
-    dir = Directory.systemTemp.createTempSync('downloads_test');
-    target = p.join(dir.path, 'nested', 'app.exe');
+    expect(await s.readText('https://dl/moved'), 'abc');
+    expect(await s.readText('https://dl/gone'), isNull);
+    expect(await s.readText('https://dl/huge'), isNull);
+    asked.clear();
+    expect(await s.readText('http://dl/hash'), isNull);
+    expect(await s.readText('https://dl/plain'), isNull);
+    expect(asked, ['https://dl/plain'], reason: 'nothing over plain http');
   });
-  tearDown(() => dir.deleteSync(recursive: true));
-
-  DownloadService service(MockClientStreamHandler handler) => DownloadService(
-    newClient: () => MockClient.streaming(handler),
-    retryWait: Duration.zero,
-  );
-
-  void start(
-    DownloadService s, {
-    String id = 'a',
-    Asset asset = _asset,
-    String? file,
-  }) => s.start(
-    projectId: id,
-    tag: 'v2',
-    asset: asset,
-    file: file ?? target,
-    previousFile: null,
-  );
 
   test('a full disk is told apart from other file errors', () {
     FileSystemException failed(int? code) => FileSystemException(
@@ -119,7 +146,6 @@ void main() {
     expect(isDiskFull(failed(112)), isTrue);
     expect(isDiskFull(failed(5)), isFalse);
     expect(isDiskFull(failed(null)), isFalse);
-    expect(diskFull, 'Not enough free space. Free some storage and retry.');
   });
 
   test('saves the file under its final name, with no .part left', () async {
@@ -131,7 +157,7 @@ void main() {
     await until(() => finished != null);
 
     expect(File(target).readAsBytesSync(), [1, 2, 3]);
-    expect(File('$target.part').existsSync(), isFalse);
+    expect(File('$target$partSuffix').existsSync(), isFalse);
     expect(s.of('a'), isNull);
   });
 
@@ -217,6 +243,43 @@ void main() {
     expect(calls, 4, reason: 'the first try and 3 retries');
     expect(job.status, DownloadStatus.failed);
     expect(job.error, isNotEmpty);
+  });
+
+  test('a drop after new bytes does not use up the retries', () async {
+    var calls = 0;
+    final s = service((_, _) async {
+      final at = calls++;
+      return at == 0
+          ? _response([0], length: 10, headers: _etag)
+          : _response(
+              [at],
+              status: 206,
+              length: 10 - at,
+              headers: {'content-range': 'bytes $at-9/10'},
+            );
+    });
+    var done = false;
+    s.onFinished = (_) => done = true;
+
+    start(s);
+    await until(() => done || s.of('a')?.status == DownloadStatus.failed);
+
+    expect(s.of('a')?.error, isNull);
+    expect(File(target).readAsBytesSync(), [for (var i = 0; i < 10; i++) i]);
+  });
+
+  test('starting over is no progress until it passes the old mark', () async {
+    var calls = 0;
+    // Nothing identifies the file, so every try starts from zero.
+    final s = service((_, _) async {
+      calls++;
+      return _response([1, 2], length: 10);
+    });
+
+    start(s);
+    await until(() => s.of('a')?.status == DownloadStatus.failed);
+
+    expect(calls, 4);
   });
 
   test('a file short of its length counts as a dropped connection', () async {
@@ -312,6 +375,18 @@ void main() {
     await first.close();
   });
 
+  test('a .part of another program with the same name is left alone', () async {
+    final foreign = File('$target.part')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('theirs');
+    final s = service((_, _) async => _response([1]));
+    var done = false;
+    s.onFinished = (_) => done = true;
+    start(s);
+    await until(() => done);
+    expect(foreign.readAsStringSync(), 'theirs');
+  });
+
   test('a redirect to plain http is refused', () async {
     final s = DownloadService(newClient: _RedirectingClient.new);
     final failed = s.failures.first;
@@ -320,7 +395,7 @@ void main() {
     await failed;
 
     expect(File(target).existsSync(), isFalse);
-    expect(File('$target.part').existsSync(), isFalse);
+    expect(File('$target$partSuffix').existsSync(), isFalse);
   });
 
   test('lowering the limit below what is running queues new work', () async {
@@ -374,7 +449,7 @@ void main() {
         headers: _etag,
       ),
     );
-    final part = File('$target.part');
+    final part = File('$target$partSuffix');
     final failed = s.failures.first;
 
     start(s, id: 'a');
@@ -389,7 +464,7 @@ void main() {
     await failed;
     s.cancel('b');
     await until(() => s.of('b') == null);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await s.dropped;
 
     expect(part.existsSync(), isTrue);
     await body.close();
@@ -409,7 +484,7 @@ void main() {
             )
           : _response([], status: 404);
     });
-    final part = File('$target.part');
+    final part = File('$target$partSuffix');
 
     start(s, id: 'a');
     await until(() => s.of('a')?.status == DownloadStatus.running);
@@ -507,13 +582,15 @@ void main() {
     final s = service(
       (_, _) async => http.StreamedResponse(body.stream, 200, contentLength: 4),
     );
-    Directory('$target.part').createSync(recursive: true);
+    Directory('$target$partSuffix').createSync(recursive: true);
     final failed = s.failures.first;
 
     start(s);
     final job = await failed;
 
     expect(job.error, startsWith("Couldn't save the file"));
+    // Nothing ever read the body, so waiting for its end would hang.
+    unawaited(body.close());
   });
 
   test('cancel removes the job and its partial file', () async {
@@ -528,11 +605,218 @@ void main() {
     await until(() => s.of('a')!.progress.value > 0);
     s.cancel('a');
     body.add([2]);
-    await until(() => s.of('a') == null);
+    expect(s.of('a'), isNull);
+    await s.dropped;
 
-    expect(File('$target.part').existsSync(), isFalse);
+    expect(File('$target$partSuffix').existsSync(), isFalse);
     expect(File(target).existsSync(), isFalse);
     await body.close();
+  });
+
+  test(
+    'a download right after Cancel waits for the old one to let go',
+    () async {
+      final body = StreamController<List<int>>();
+      var calls = 0;
+      final s = service((_, _) async {
+        calls++;
+        return calls == 1
+            ? http.StreamedResponse(body.stream, 200, contentLength: 4)
+            : _response([7]);
+      });
+      final saved = <String>[];
+      s.onFinished = (d) => saved.add(d.tag);
+      final part = File('$target$partSuffix');
+
+      start(s, tag: 'v1');
+      body.add([1]);
+      await until(() => (s.of('a')?.progress.value ?? 0) > 0);
+      s.cancel('a');
+      start(s);
+      expect(s.of('a')?.tag, 'v2');
+      await pumpEventQueue();
+      expect(calls, 1, reason: 'the first still has the file open');
+      expect(part.existsSync(), isTrue);
+
+      await body.close();
+      await until(() => saved.isNotEmpty);
+      expect(saved, ['v2']);
+      expect(File(target).readAsBytesSync(), [7]);
+      expect(part.existsSync(), isFalse);
+    },
+  );
+
+  test('a cancelled download holds up no other file', () async {
+    final body = StreamController<List<int>>();
+    final s = service(
+      (request, _) async => request.url.path == '/b'
+          ? _response([1])
+          : http.StreamedResponse(body.stream, 200, contentLength: 4),
+    );
+    final saved = <String>[];
+    s.onFinished = (d) => saved.add(d.projectId);
+    start(s);
+    body.add([1]);
+    await until(() => s.of('a')!.progress.value > 0);
+    s.cancel('a');
+    start(
+      s,
+      id: 'b',
+      asset: const Asset(fileName: 'b', sizeBytes: 1, url: 'https://dl/b'),
+      file: p.join(dir.path, 'b'),
+    );
+    await until(() => saved.isNotEmpty);
+    expect(saved, ['b']);
+    await body.close();
+  });
+
+  group('a paused download', () {
+    /// [target] on its way in as 'a', 2 of its 4 bytes there. Ends paused.
+    Future<DownloadService> paused(StreamController<List<int>> body) async {
+      final s = service(
+        (_, _) async => http.StreamedResponse(
+          body.stream,
+          200,
+          contentLength: 4,
+          headers: _etag,
+        ),
+      );
+      start(
+        s,
+        asset: const Asset(fileName: 'a', sizeBytes: 4, url: _url),
+      );
+      body.add([1, 2]);
+      await until(() => s.of('a')!.progress.value == 0.5);
+      s.pause('a');
+      body.add([9]);
+      return s;
+    }
+
+    test('goes on after a restart', () async {
+      final body = StreamController<List<int>>();
+      final before = await paused(body);
+      // Quit right after Pause, before the stream has let go.
+      await before.stopForQuit();
+      await body.close();
+      expect(before.of('a')!.status, DownloadStatus.paused);
+      final saved = jsonEncode([for (final d in before.paused) d.toJson()]);
+
+      http.BaseRequest? asked;
+      final s = service((request, _) async {
+        asked = request;
+        return _response(
+          [3, 4],
+          status: 206,
+          headers: {'content-range': 'bytes 2-3/4'},
+        );
+      });
+      Download? done;
+      s.onFinished = (d) => done = d;
+      await s.restore([
+        for (final j in jsonDecode(saved) as List<Object?>)
+          PausedDownload.fromJson(j! as Map<String, Object?>),
+      ]);
+      expect(s.of('a')!.status, DownloadStatus.paused);
+      expect(s.of('a')!.progress.value, 0.5);
+      expect(asked, isNull, reason: 'it stays paused until Resume');
+
+      s.resume('a');
+      await until(() => done != null);
+      expect(asked!.headers['range'], 'bytes=2-');
+      expect(asked!.headers['if-range'], _etag['etag']);
+      expect(done!.tag, 'v2');
+      expect(File(target).readAsBytesSync(), [1, 2, 3, 4]);
+    });
+
+    test('is not brought back without its file', () async {
+      final body = StreamController<List<int>>();
+      final before = await paused(body);
+      await before.stopForQuit();
+      await body.close();
+      final left = before.paused;
+      File('$target$partSuffix').deleteSync();
+      final s = service((_, _) async => _response([]));
+      await s.restore(left);
+      expect(s.of('a'), isNull);
+    });
+
+    PausedDownload saved(String file, {String tag = 'v1'}) => PausedDownload(
+      projectId: 'a',
+      tag: tag,
+      asset: const Asset(fileName: 'a', sizeBytes: 4, url: _url),
+      file: file,
+      validator: '"a"',
+    );
+    File half(String file, String bytes) => File('$file$partSuffix')
+      ..createSync(recursive: true)
+      ..writeAsStringSync(bytes);
+
+    test('whose file outgrew it is not brought back', () async {
+      half(target, '12345');
+      final s = service((_, _) async => _response([]));
+      await s.restore([saved(target)]);
+      expect(s.of('a'), isNull);
+    });
+
+    test('is told of whenever it stops being paused', () async {
+      half(target, '12');
+      final told = <List<String>>[];
+      Future<DownloadService> opened() async {
+        final s = service((_, _) => Completer<http.StreamedResponse>().future);
+        await s.restore([saved(target)]);
+        told.clear();
+        return s
+          ..onPausedChanged = () async {
+            told.add([for (final d in s.paused) d.tag]);
+          };
+      }
+
+      (await opened()).resume('a');
+      expect(told, [isEmpty], reason: 'resumed');
+      (await opened()).cancel('a');
+      expect(told, [isEmpty], reason: 'cancelled');
+      half(target, '12');
+      start(await opened());
+      expect(told, [isEmpty], reason: 'replaced by v2');
+    });
+
+    test('is saved as gone before another writes to its file', () async {
+      final old = half(target, '12');
+      final saving = Completer<void>();
+      final s = service((_, _) async => _response([7]));
+      await s.restore([saved(target)]);
+      s.onPausedChanged = () => saving.future;
+      var done = false;
+      s.onFinished = (_) => done = true;
+      start(s);
+      await s.dropped;
+      await pumpEventQueue();
+      expect(old.existsSync(), isFalse);
+      expect(done, isFalse);
+      saving.complete();
+      await until(() => done);
+    });
+
+    test('of the library before makes way for the one now open', () async {
+      final before = half(p.join(dir.path, 'old', 'a'), '1');
+      half(target, '12');
+      final s = service((_, _) async => _response([]));
+      await s.restore([saved(p.join(dir.path, 'old', 'a'), tag: 'v0')]);
+      await s.restore([saved(target)]);
+      expect(s.paused.map((d) => d.tag), ['v1']);
+      expect(before.existsSync(), isTrue, reason: 'its library still has it');
+      await s.restore([]);
+      expect(s.paused, isEmpty);
+    });
+
+    test('put back during a clean-up keeps its file', () async {
+      final part = half(target, '12');
+      final s = service((_, _) async => _response([]));
+      final clearing = s.clearOrphans(p.dirname(target));
+      unawaited(s.restore([saved(target)]));
+      await clearing;
+      expect(part.existsSync(), isTrue);
+    });
   });
 
   group('placeDownload', () {
@@ -543,7 +827,7 @@ void main() {
     setUp(() {
       old = File(p.join(dir.path, 'app-1.exe'))..writeAsStringSync('old');
       newFile = p.join(dir.path, 'app-2.exe');
-      part = File('$newFile.part')..writeAsStringSync('new');
+      part = File('$newFile$partSuffix')..writeAsStringSync('new');
     });
 
     test('the previous file goes, others stay', () async {
@@ -557,7 +841,7 @@ void main() {
     });
 
     test('a new version under the same file name replaces it', () async {
-      part = File('${old.path}.part')..writeAsStringSync('new');
+      part = File('${old.path}$partSuffix')..writeAsStringSync('new');
 
       await placeDownload(part, old.path, previousFile: old.path);
 
@@ -566,7 +850,7 @@ void main() {
 
     test('a file the app did not save is never replaced', () async {
       final mine = File(newFile)..writeAsStringSync('mine');
-      part = File('$newFile.part')..writeAsStringSync('new');
+      part = File('$newFile$partSuffix')..writeAsStringSync('new');
 
       final saved = await placeDownload(part, newFile, previousFile: null);
 

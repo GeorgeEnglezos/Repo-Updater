@@ -1,19 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/project.dart';
 import '../services/app_state.dart';
 import '../services/device.dart';
+import '../services/format.dart';
 import '../services/hosts.dart' show StarList;
 import '../services/repo_ref.dart';
 import '../theme/ui_tokens.dart';
 import '../widgets/accounts.dart' show showConnectDialog;
-import '../widgets/folder_field.dart';
 import '../widgets/import_progress.dart';
-import '../widgets/project_actions.dart' show setDefaultPlatforms;
+import '../widgets/link_adder.dart';
 import '../widgets/setting_rows.dart';
 import '../widgets/status.dart';
-import 'settings_screen.dart' show changeDownloadLayout;
+import 'settings_screen.dart';
 
 // Every Downloads setting is a desktop one, so a phone skips that step.
 // Notifications come only where the system asks before showing any.
@@ -21,7 +22,7 @@ import 'settings_screen.dart' show changeDownloadLayout;
 // [adding] is the Add projects step's picks, which the main button adds.
 List<(String, Widget Function(AppState, Set<String> had, _Adding adding))>
 _steps(AppState state) => [
-  ('Sign in', (state, _, _) => _SignInStep(state: state)),
+  ('Connect', (state, _, _) => _ConnectStep(state: state)),
   (
     _projectsTitle,
     (state, had, adding) =>
@@ -33,7 +34,9 @@ _steps(AppState state) => [
     ('Notifications', (state, _, _) => _NotificationsStep(state: state)),
 ];
 const _projectsTitle = 'Add projects';
-const _width = 520.0;
+
+/// Names the wizard's route, for code that closes the dialogs above the shell.
+const setupWizardRoute = 'setup';
 
 /// The first-run setup. However it is closed, the library is saved so it
 /// isn't shown again.
@@ -41,6 +44,7 @@ Future<void> showSetupWizard(BuildContext context, AppState state) async {
   await showDialog<void>(
     context: context,
     barrierDismissible: false,
+    routeSettings: const RouteSettings(name: setupWizardRoute),
     builder: (_) => SetupWizard(state: state),
   );
   await state.finishSetup();
@@ -80,7 +84,9 @@ class _SetupWizardState extends State<SetupWizard> {
     final state = widget.state;
     // The switch on the Checking step showed off, so that is the answer.
     if (state.hasTray && state.settings.keepRunning == null) {
-      state.updateSettings(state.settings.copyWith(keepRunning: false));
+      unawaited(
+        state.updateSettings(state.settings.copyWith(keepRunning: false)),
+      );
     }
     Navigator.pop(context);
   }
@@ -93,9 +99,14 @@ class _SetupWizardState extends State<SetupWizard> {
       return const FilledButton(onPressed: null, child: Text('Adding...'));
     }
     if (waiting != null) {
-      return FilledButton(onPressed: _adding.run, child: Text(waiting));
+      return FilledButton(
+        autofocus: true,
+        onPressed: _adding.run,
+        child: Text(waiting),
+      );
     }
     return FilledButton(
+      autofocus: true,
       onPressed: _last ? _finish : () => setState(() => _step++),
       child: Text(_last ? 'Finish' : 'Next'),
     );
@@ -108,7 +119,7 @@ class _SetupWizardState extends State<SetupWizard> {
     final steps = _steps(state);
     return Dialog(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: _width),
+        constraints: const BoxConstraints(maxWidth: UiSize.dialogWide),
         child: Padding(
           padding: const EdgeInsets.all(UiSpace.xl),
           child: ListenableBuilder(
@@ -156,7 +167,7 @@ class _SetupWizardState extends State<SetupWizard> {
                   overflowSpacing: UiSpace.sm,
                   children: [
                     if (!_last)
-                      TextButton(
+                      OutlinedButton(
                         onPressed: () => Navigator.pop(context),
                         child: const Text('Skip setup'),
                       ),
@@ -217,16 +228,16 @@ class _Dots extends StatelessWidget {
 }
 
 /// Offers the GitHub CLI's sign-in when there is one, and a token always.
-class _SignInStep extends StatefulWidget {
-  const _SignInStep({required this.state});
+class _ConnectStep extends StatefulWidget {
+  const _ConnectStep({required this.state});
 
   final AppState state;
 
   @override
-  State<_SignInStep> createState() => _SignInStepState();
+  State<_ConnectStep> createState() => _ConnectStepState();
 }
 
-class _SignInStepState extends State<_SignInStep> {
+class _ConnectStepState extends State<_ConnectStep> {
   bool _looking = false;
 
   /// The GitHub CLI is signed in, so that can be offered.
@@ -240,7 +251,7 @@ class _SignInStepState extends State<_SignInStep> {
     super.initState();
     if (widget.state.accounts.of(Host.github) == null) {
       _looking = true;
-      _lookForCli();
+      unawaited(_lookForCli());
     }
   }
 
@@ -289,10 +300,10 @@ class _SignInStepState extends State<_SignInStep> {
           Row(
             spacing: UiSpace.sm,
             children: [
-              Icon(Icons.check_circle, color: t.success, size: 20),
+              Icon(Icons.check_circle, color: t.success, size: UiSize.icon),
               Flexible(
                 child: Text(
-                  'Signed in to GitHub as @${account.login}',
+                  'Connected to GitHub as @${account.login}',
                   style: TextStyle(color: t.foreground),
                 ),
               ),
@@ -300,14 +311,14 @@ class _SignInStepState extends State<_SignInStep> {
           )
         else
           Text(
-            'Sign in to import your stars and check hundreds of projects '
+            'Connect GitHub to import your stars and check hundreds of projects '
             'without hitting limits. You can also skip this.',
             style: TextStyle(color: t.mutedForeground),
           ),
         if (account == null && _cliError != null)
           Text(
             'Your GitHub CLI sign-in could not be used. $_cliError',
-            style: TextStyle(fontSize: 13, color: t.error),
+            style: t.caption.copyWith(color: t.error),
           ),
         if (account == null && _cliFound) ...[
           Text(
@@ -317,7 +328,7 @@ class _SignInStepState extends State<_SignInStep> {
           ),
           FilledButton(
             onPressed: _tryCli,
-            child: const Text('Use that sign-in'),
+            child: const Text('Connect with GitHub CLI'),
           ),
         ],
         OutlinedButton(
@@ -327,8 +338,8 @@ class _SignInStepState extends State<_SignInStep> {
             account != null
                 ? 'Use a different account'
                 : _cliFound
-                ? 'Sign in another way'
-                : 'Sign in to GitHub',
+                ? 'Connect another way'
+                : 'Connect GitHub',
           ),
         ),
       ],
@@ -339,27 +350,20 @@ class _SignInStepState extends State<_SignInStep> {
 /// What the Add projects step has ticked or pasted, and adding it. The
 /// wizard keeps it, so its main button can offer to add what is waiting and
 /// the picks survive Back and Next.
-class _Adding extends ChangeNotifier {
-  _Adding(this.state) {
+class _Adding extends LinkAdder {
+  _Adding(super.state) {
     _pickedFor = login;
-    link.addListener(notifyListeners);
     state.accounts.addListener(_accountChanged);
   }
 
-  final AppState state;
-  final link = TextEditingController();
   final picked = <String>{};
   bool allStars = false;
-  bool busy = false;
-  bool stopping = false;
-  (int, int) progress = (0, 0);
 
   /// Why pasted links couldn't be added, shown under the field.
   String? error;
 
   /// What an import of stars or lists did.
   String? summary;
-  bool _disposed = false;
 
   /// The account the ticks were made under.
   String? _pickedFor;
@@ -378,9 +382,6 @@ class _Adding extends ChangeNotifier {
       ? null
       : state.accounts.of(Host.github)?.login;
 
-  static List<String> _split(String text) =>
-      text.split(RegExp(r'[\s,]+')).where((t) => t.isNotEmpty).toList();
-
   List<String> get _groups {
     final login = this.login;
     if (login == null) return const [];
@@ -394,51 +395,27 @@ class _Adding extends ChangeNotifier {
   String? get waiting {
     final login = this.login;
     final lists = login == null ? 0 : picked.length;
-    final links = _split(link.text).length;
+    final links = this.links.length;
     final parts = [
       if (allStars && login != null) 'all stars',
-      if (lists > 0) '$lists ${lists == 1 ? 'list' : 'lists'}',
-      if (links > 0) '$links ${links == 1 ? 'link' : 'links'}',
+      if (lists > 0) plural(lists, 'list'),
+      if (links > 0) plural(links, 'link'),
     ];
     return parts.isEmpty ? null : 'Add ${parts.join(', ')}';
   }
 
   void changed() => notifyListeners();
 
-  void stop() {
-    stopping = true;
-    notifyListeners();
-  }
-
-  /// Adds everything waiting, in one run with one progress bar.
+  /// Adds everything waiting.
   Future<void> run() async {
+    if (busy || waiting == null) return;
     final groups = _groups;
-    final pasted = _split(link.text);
-    if (busy || (groups.isEmpty && pasted.isEmpty)) return;
+    final pasted = links;
     final had = {for (final p in state.projects) p.id.toLowerCase()};
-    busy = true;
-    stopping = false;
-    progress = (0, 0);
     error = null;
     summary = null;
-    notifyListeners();
-    try {
-      final report = await state.addLinks(
-        [...groups, ...pasted].join('\n'),
-        onProgress: (done, total) {
-          if (_disposed) return;
-          progress = (done, total);
-          notifyListeners();
-        },
-        stop: () => stopping,
-      );
-      if (!_disposed) _show(report, groups, pasted, had);
-    } finally {
-      if (!_disposed) {
-        busy = false;
-        notifyListeners();
-      }
-    }
+    final report = await add(groups: groups);
+    if (report != null) _show(report, groups, pasted, had);
   }
 
   /// Ticks a Stop kept back stay; the rest of a group's news goes in
@@ -472,28 +449,24 @@ class _Adding extends ChangeNotifier {
     }
     final lines = {
       for (final link in report.invalid)
-        if (mine.contains(link)) 'Not a repository link: $link',
+        if (mine.contains(link)) '${LinkAdder.invalid}: $link',
       for (final MapEntry(key: link, value: why) in report.failed.entries)
         if (mine.contains(link)) '$link: $why',
       // Only what was there before: a repo this run added is no news.
       for (final link in report.duplicates)
         if (mine.contains(link) &&
             had.contains(parseRepoRef(link)?.id.toLowerCase()))
-          'Already in library: $link',
+          '${LinkAdder.duplicate}: $link',
     };
     error = lines.isEmpty ? null : lines.join('\n');
-    // Pasted links that went wrong or weren't tried stay, to fix or retry.
-    final keep = {...report.invalid, ...report.failed.keys, ...untried};
-    link.text = pasted.where(keep.contains).toSet().join('\n');
+    notifyListeners();
   }
 
   @override
   void dispose() {
-    _disposed = true;
     // Closing the wizard ends an add; what is in stays in.
     stopping = true;
     state.accounts.removeListener(_accountChanged);
-    link.dispose();
     super.dispose();
   }
 }
@@ -527,7 +500,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
   void initState() {
     super.initState();
     final login = widget.adding.login;
-    if (login != null) _loadLists(login);
+    if (login != null) unawaited(_loadLists(login));
   }
 
   Future<void> _loadLists(String login) async {
@@ -558,7 +531,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
       for (final p in state.projects)
         if (!widget.had.contains(p.id)) p,
     ];
-    final muted = TextStyle(fontSize: 13, color: t.mutedForeground);
+    final muted = t.caption;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: UiSpace.md,
@@ -571,14 +544,11 @@ class _ProjectsStepState extends State<_ProjectsStep> {
           ),
         if (login == null || a.summary != null)
           Text(
-            a.summary ?? 'Sign in to import your stars and star lists.',
+            a.summary ?? 'Connect GitHub to import your stars and star lists.',
             style: muted,
           ),
         if (login != null) ...[
-          Text(
-            'GitHub stars',
-            style: TextStyle(fontWeight: FontWeight.w500, color: t.foreground),
-          ),
+          Text('GitHub stars', style: t.label),
           CheckTile(
             key: const ValueKey('all-stars'),
             dense: true,
@@ -618,14 +588,8 @@ class _ProjectsStepState extends State<_ProjectsStep> {
               ),
         ],
         Text('or', style: TextStyle(color: t.mutedForeground)),
-        // Enter starts a new line so a pasted list keeps its line breaks;
-        // Ctrl+Enter (Cmd+Enter on macOS) adds, like the main button.
-        CallbackShortcuts(
-          bindings: {
-            const SingleActivator(LogicalKeyboardKey.enter, control: true):
-                a.run,
-            const SingleActivator(LogicalKeyboardKey.enter, meta: true): a.run,
-          },
+        AddOnCtrlEnter(
+          onAdd: a.run,
           child: TextField(
             controller: a.link,
             enabled: !a.busy,
@@ -634,7 +598,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
             keyboardType: TextInputType.multiline,
             autocorrect: false,
             decoration: InputDecoration(
-              // 10 + a 24 line + 10 = the 44 of a button, like every other
+              // 10 + a 24 line + 10 = [UiSize.control], like every other
               // field. The decorator ignores a min height, so padding it is.
               contentPadding: EdgeInsets.symmetric(
                 horizontal: UiSpace.md,
@@ -647,10 +611,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
             ),
           ),
         ),
-        Text(
-          'Added (${projects.length})',
-          style: TextStyle(fontWeight: FontWeight.w500, color: t.foreground),
-        ),
+        Text('Added (${projects.length})', style: t.label),
         if (projects.isEmpty)
           Text('Nothing added yet.', style: TextStyle(color: t.mutedForeground))
         else
@@ -672,7 +633,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
                     ),
                     IconButton(
                       tooltip: 'Remove ${p.name}',
-                      icon: const Icon(Icons.close, size: 18),
+                      icon: const Icon(Icons.close, size: UiSize.icon),
                       onPressed: () => state.remove(p.id),
                     ),
                   ],
@@ -693,55 +654,20 @@ class _DownloadsStep extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final s = state.settings;
     return SettingsCard(
       children: [
-        SettingRow(
-          label: 'Download folder',
-          stacked: true,
-          control: FolderField(
-            value: s.downloadFolder,
-            hint: state.defaultDownloadRoot,
-            onChanged: (f) async {
-              // A library set up before, on this device or another, needs
-              // no setup.
-              final adopted = await changeDownloadLayout(
-                context,
-                state,
-                s.copyWith(downloadFolder: f),
-              );
-              if (adopted && context.mounted) Navigator.pop(context);
-            },
-          ),
+        downloadFolderRow(
+          context,
+          state,
+          // A library set up before, on this device or another, needs no
+          // setup.
+          onAdopted: () {
+            if (context.mounted) Navigator.pop(context);
+          },
         ),
-        // Setup can run again later, with files already downloaded.
-        SettingSwitch(
-          label: 'Group downloads by library folder',
-          note: s.groupByFolder
-              ? 'Projects save to <library folder>/<project>.'
-              : 'Each project gets its own folder.',
-          value: s.groupByFolder,
-          onChanged: (v) => changeDownloadLayout(
-            context,
-            state,
-            s.copyWith(groupByFolder: v),
-          ),
-        ),
-        SettingRow(
-          label: 'Platforms to download',
-          stacked: true,
-          control: PlatformChecks(
-            chosen: state.defaultPlatforms,
-            onChanged: (next) => setDefaultPlatforms(context, state, next),
-          ),
-        ),
-        SettingSwitch(
-          label: 'Desktop shortcut for portable apps',
-          note: 'Adds one when a portable app is installed.',
-          value: s.desktopShortcut,
-          onChanged: (v) =>
-              state.updateSettings(s.copyWith(desktopShortcut: v)),
-        ),
+        groupDownloadsRow(context, state),
+        platformsRow(context, state),
+        desktopShortcutRow(state),
       ],
     );
   }
@@ -783,9 +709,12 @@ class _NotificationsStepState extends State<_NotificationsStep> {
   @override
   void initState() {
     super.initState();
-    widget.state.refreshNotificationStatus().whenComplete(() {
-      if (mounted) setState(() => _read = true);
-    });
+    unawaited(_readStatus());
+  }
+
+  Future<void> _readStatus() async {
+    await widget.state.refreshNotificationStatus();
+    if (mounted) setState(() => _read = true);
   }
 
   Future<void> _ask() async {

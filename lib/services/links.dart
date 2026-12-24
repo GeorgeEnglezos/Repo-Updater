@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:url_launcher/url_launcher.dart';
 
+import 'device.dart';
 import 'installer.dart' show androidInstaller;
 
 /// Release notes are third-party text, so a link in them must never start
@@ -33,7 +34,7 @@ Future<bool> openFolder(String folder) async {
   try {
     await Directory(folder).create(recursive: true);
     // Android won't open a folder by path, only its own Downloads screen.
-    if (Platform.isAndroid) {
+    if (isAndroid) {
       await androidInstaller.invokeMethod<void>('openDownloads');
       return true;
     }

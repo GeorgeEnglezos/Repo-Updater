@@ -1,20 +1,9 @@
-import 'dart:io' show Platform;
-
 import '../models/project.dart';
+import 'device.dart';
 
 /// How GitHub requests sign in: anonymously, with the GitHub CLI's token
 /// once the anonymous limit is hit, or with that token from the start.
 enum GitHubSource { api, cliBackup, cli }
-
-/// Android's notification channels.
-enum NoteChannel {
-  updates('Updates'),
-  downloads('Downloads and installs'),
-  problems('Problems');
-
-  const NoteChannel(this.label);
-  final String label;
-}
 
 /// The choices for pausing automatic checks.
 enum CheckPause {
@@ -64,8 +53,8 @@ enum AutoMethod {
   /// The ones that can happen on [os]: the installers are Windows only, and
   /// a macOS app, a package or an APK always needs a person.
   static List<AutoMethod> on(String os) => switch (os) {
-    'windows' => values,
-    'linux' => const [portable],
+    Os.windows => values,
+    Os.linux => const [portable],
     _ => const [],
   };
 }
@@ -94,7 +83,7 @@ CheckPause pauseChoice(DateTime? until, DateTime now) {
 bool checkDue(DateTime now, Settings s, DateTime? last) =>
     last == null || now.difference(last) >= s.checkEvery;
 
-/// Global settings that change how checks behave.
+/// Global settings, saved with the library.
 class Settings {
   const Settings({
     this.maturityHours = 24,
@@ -103,11 +92,14 @@ class Settings {
     this.darkTheme = false,
     this.gridView = false,
     this.sort = LibrarySort.added,
+    this.libraryByFolder = false,
     this.panelWidth = 440,
     this.windowBounds,
+    this.windowMaximized = false,
     this.downloadFolder = '',
     this.groupByFolder = false,
     this.maxDownloads = 3,
+    this.oldReleases = OldReleases.delete,
     this.deleteAfterInstall = false,
     this.desktopShortcut = false,
     this.autoInstall = true,
@@ -134,12 +126,19 @@ class Settings {
   /// How the Library orders its projects.
   final LibrarySort sort;
 
+  /// The Library lists its projects under their folders' names.
+  final bool libraryByFolder;
+
   /// Width of the project panel beside the list, as last dragged.
   final double panelWidth;
 
   /// The desktop window as last closed: left, top, width, height. Null until
   /// then.
   final List<double>? windowBounds;
+
+  /// Whether the window was maximized when last closed. [windowBounds] then
+  /// hold where it goes when it no longer is.
+  final bool windowMaximized;
 
   /// Where downloads go. Empty means the platform's default folder.
   final String downloadFolder;
@@ -150,11 +149,14 @@ class Settings {
   /// How many files download at once.
   final int maxDownloads;
 
+  /// What happens to a project's older releases, unless it has its own choice.
+  final OldReleases oldReleases;
+
   /// Removes a portable app's archive once it is unpacked, and an APK once
   /// it is installed.
   final bool deleteAfterInstall;
 
-  /// New portable apps get a Desktop shortcut. The install sheet starts
+  /// New portable apps get a Desktop shortcut. The install dialog starts
   /// from this.
   final bool desktopShortcut;
 
@@ -194,7 +196,7 @@ class Settings {
   final DateTime? lastCheck;
 
   Duration get checkEvery =>
-      Duration(minutes: checkMinutes ?? (Platform.isAndroid ? 180 : 60));
+      Duration(minutes: checkMinutes ?? (isAndroid ? 180 : 60));
 
   Duration get window => Duration(hours: maturityHours);
 
@@ -205,11 +207,14 @@ class Settings {
     bool? darkTheme,
     bool? gridView,
     LibrarySort? sort,
+    bool? libraryByFolder,
     double? panelWidth,
     List<double>? windowBounds,
+    bool? windowMaximized,
     String? downloadFolder,
     bool? groupByFolder,
     int? maxDownloads,
+    OldReleases? oldReleases,
     bool? deleteAfterInstall,
     bool? desktopShortcut,
     bool? autoInstall,
@@ -230,11 +235,14 @@ class Settings {
     darkTheme: darkTheme ?? this.darkTheme,
     gridView: gridView ?? this.gridView,
     sort: sort ?? this.sort,
+    libraryByFolder: libraryByFolder ?? this.libraryByFolder,
     panelWidth: panelWidth ?? this.panelWidth,
     windowBounds: windowBounds ?? this.windowBounds,
+    windowMaximized: windowMaximized ?? this.windowMaximized,
     downloadFolder: downloadFolder ?? this.downloadFolder,
     groupByFolder: groupByFolder ?? this.groupByFolder,
     maxDownloads: maxDownloads ?? this.maxDownloads,
+    oldReleases: oldReleases ?? this.oldReleases,
     deleteAfterInstall: deleteAfterInstall ?? this.deleteAfterInstall,
     desktopShortcut: desktopShortcut ?? this.desktopShortcut,
     autoInstall: autoInstall ?? this.autoInstall,
@@ -257,11 +265,14 @@ class Settings {
     'darkTheme': darkTheme,
     'gridView': gridView,
     'sort': sort.name,
+    'libraryByFolder': libraryByFolder,
     'panelWidth': panelWidth,
     'windowBounds': windowBounds,
+    'windowMaximized': windowMaximized,
     'downloadFolder': downloadFolder,
     'groupByFolder': groupByFolder,
     'maxDownloads': maxDownloads,
+    'oldReleases': oldReleases.name,
     'deleteAfterInstall': deleteAfterInstall,
     'desktopShortcut': desktopShortcut,
     'autoInstall': autoInstall,
@@ -300,13 +311,16 @@ class Settings {
       darkTheme: read<bool>('darkTheme') ?? d.darkTheme,
       gridView: read<bool>('gridView') ?? d.gridView,
       sort: named(LibrarySort.values, 'sort') ?? d.sort,
+      libraryByFolder: read<bool>('libraryByFolder') ?? d.libraryByFolder,
       panelWidth: read<num>('panelWidth')?.toDouble() ?? d.panelWidth,
       windowBounds: bounds?.length == 4
           ? [for (final n in bounds!) n.toDouble()]
           : null,
+      windowMaximized: read<bool>('windowMaximized') ?? d.windowMaximized,
       downloadFolder: read<String>('downloadFolder') ?? d.downloadFolder,
       groupByFolder: read<bool>('groupByFolder') ?? d.groupByFolder,
       maxDownloads: read<int>('maxDownloads') ?? d.maxDownloads,
+      oldReleases: named(OldReleases.values, 'oldReleases') ?? d.oldReleases,
       deleteAfterInstall:
           read<bool>('deleteAfterInstall') ?? d.deleteAfterInstall,
       desktopShortcut: read<bool>('desktopShortcut') ?? d.desktopShortcut,

@@ -9,7 +9,7 @@ import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/theme/app_theme.dart';
 import 'package:repo_updater/theme/ui_tokens.dart';
-import 'package:repo_updater/widgets/install_sheet.dart';
+import 'package:repo_updater/widgets/install_dialog.dart';
 
 import '../fixtures.dart';
 
@@ -42,10 +42,10 @@ void main() {
   late List<String> ran;
 
   setUp(() {
-    dir = Directory.systemTemp.createTempSync('install_sheet');
+    dir = Directory.systemTemp.createTempSync('install_dialog');
     ran = [];
   });
-  tearDown(() => dir.deleteSync(recursive: true));
+  tearDown(() => deleteWhenFree(dir));
 
   AppState stateFor(Project project, {String listing = ''}) => AppState(
     checkerFor: (_) => throw UnimplementedError(),
@@ -70,14 +70,14 @@ void main() {
       MaterialApp(
         theme: buildTheme(UiTokens.light, Brightness.light),
         home: Scaffold(
-          body: InstallSheet(state: state, project: project),
+          body: InstallDialog(state: state, project: project),
         ),
       ),
     );
-    // The sheet reads the file, then its checksum.
+    // The dialog reads the file, then its checksum.
     await pumpUntil(
       tester,
-      () => find.text('Checking the file').evaluate().isEmpty,
+      () => find.text('Checking the file...').evaluate().isEmpty,
     );
   }
 
@@ -98,6 +98,17 @@ void main() {
       find.byType(RadioGroup<String>),
     );
     expect(group.groupValue, 'app.exe');
+  });
+
+  testWidgets('a zip with no program in it names none', (tester) async {
+    final project = _project(file('app.zip'));
+    final state = stateFor(project, listing: 'app.jar\n');
+    await open(tester, state, project);
+    await tester.ensureVisible(find.text('Install'));
+    await tester.tap(find.text('Install'));
+
+    expect(state.installs.of(project.id)!.request.executable, isNull);
+    await pumpUntil(tester, () => !state.installs.active);
   });
 
   testWidgets('nothing runs before the button is pressed', (tester) async {
@@ -221,6 +232,30 @@ void main() {
     expect(find.textContaining('Backs up'), findsOneWidget);
   });
 
+  testWidgets('a version that is still kept is said to be put back', (
+    tester,
+  ) async {
+    File(
+      p.join(dir.path, backupFolder, 'v2', 'app.exe'),
+    ).createSync(recursive: true);
+    final project = _project(
+      file('app.zip'),
+      app: InstalledApp(
+        kind: AppKind.portable,
+        version: 'v1',
+        folder: p.join(dir.path, appFolder),
+        kept: const KeptVersion('v2', program: 'app.exe'),
+      ),
+    );
+    await open(tester, stateFor(project, listing: 'app.exe\n'), project);
+
+    expect(find.textContaining('Backs up'), findsNothing);
+    expect(
+      find.textContaining('saves and settings from when you last used v2'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('an update targets where the portable app already is', (
     tester,
   ) async {
@@ -268,7 +303,51 @@ void main() {
     await open(tester, stateFor(project), project);
 
     expect(find.text('Unsupported file type.'), findsOneWidget);
+    expect(find.text('Retry'), findsNothing);
     expect(find.byType(FilledButton), findsNothing);
+  });
+
+  testWidgets('a folder that will not open says so and keeps its button', (
+    tester,
+  ) async {
+    // Its folder is a file, so there is nothing to open.
+    final project = _project(p.join(file('taken'), 'app.zip'));
+    await open(tester, stateFor(project), project);
+    await tester.tap(find.text('Open download folder'));
+    await pumpUntil(
+      tester,
+      () => find.text("Couldn't open that folder.").evaluate().isNotEmpty,
+    );
+    expect(find.text('Open download folder'), findsOneWidget);
+  });
+
+  testWidgets('an unexpected failure says so, and Retry reads it again', (
+    tester,
+  ) async {
+    final project = _project(file('app.zip'));
+    var broken = true;
+    final state = AppState(
+      checkerFor: (_) => throw UnimplementedError(),
+      installs: InstallService(
+        os: 'windows',
+        run: (exe, args, {environment}) async =>
+            broken ? throw StateError('boom') : _ok('app.exe\n'),
+      ),
+      initial: LibraryData(projects: [project]),
+    );
+    await open(tester, state, project);
+    expect(find.text("Repo Updater couldn't check this file."), findsOneWidget);
+    expect(find.textContaining('boom'), findsNothing);
+    expect(find.text('Copy details'), findsOneWidget);
+
+    broken = false;
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Retry'));
+    await tester.pump();
+    await pumpUntil(
+      tester,
+      () => find.text('Checking the file...').evaluate().isEmpty,
+    );
+    expect(find.text('Which program is the app?'), findsOneWidget);
   });
 
   group('AppState', () {

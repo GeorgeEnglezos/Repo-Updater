@@ -23,7 +23,7 @@ const _asset = Asset(
 void main() {
   late Directory dir;
   setUp(() => dir = Directory.systemTemp.createTempSync('regressions'));
-  tearDown(() => dir.deleteSync(recursive: true));
+  tearDown(() => deleteWhenFree(dir));
 
   test(
     'starting a failed download again does not trip over its part',
@@ -53,7 +53,7 @@ void main() {
         fail = true;
         start();
         await until(() => s.of('a')?.status == DownloadStatus.failed);
-        File('$file.part').writeAsStringSync('half');
+        File('$file$partSuffix').writeAsStringSync('half');
         fail = false;
         start();
         await until(
@@ -99,6 +99,35 @@ void main() {
     expect(state.folderFor(kept), p.join(other, 'two-app'));
     expect(Project.fromJson(kept.toJson()).namedByOwner, isTrue);
   });
+
+  test(
+    'deleting a folder leaves its projects to their other one, or to none',
+    () async {
+      final shared = fixtureProject(
+        'solo',
+        folderIds: ['tools', 'games'],
+        downloaded: 'v1',
+      );
+      final only = fixtureProject(
+        'only',
+        folderIds: ['tools'],
+        downloaded: 'v1',
+      );
+      final state = stateWith(
+        data: LibraryData(
+          folders: fixtureFolders,
+          projects: [shared, only],
+          settings: Settings(downloadFolder: dir.path, groupByFolder: true),
+        ),
+      );
+      await state.deleteFolder('tools');
+      expect(
+        state.folderFor(state.byId(shared.id)!),
+        p.join(dir.path, 'Games', 'solo'),
+      );
+      expect(state.folderFor(state.byId(only.id)!), p.join(dir.path, 'only'));
+    },
+  );
 
   test('a program that only starts the same way is not taken for it', () {
     InstalledProgram? find(

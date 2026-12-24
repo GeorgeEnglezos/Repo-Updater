@@ -16,7 +16,7 @@ Future<void> showCheckReport(BuildContext context, CheckReport report) =>
         return AlertDialog(
           title: const Text('Check report'),
           content: SizedBox(
-            width: 420,
+            width: UiSize.dialog,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -50,7 +50,8 @@ Future<void> showCheckReport(BuildContext context, CheckReport report) =>
             ),
           ),
           actions: [
-            OutlinedButton(
+            FilledButton(
+              autofocus: true,
               onPressed: () => Navigator.pop(dialogContext),
               child: const Text('Close'),
             ),
@@ -90,12 +91,15 @@ class CheckedLine extends StatelessWidget {
     if (report == null) return text;
     return Tooltip(
       message: 'Open the check report',
-      child: InkWell(
-        onTap: () => showCheckReport(context, report),
-        // A line of text is too small a target on its own.
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Align(widthFactor: 1, heightFactor: 1, child: text),
+      child: Semantics(
+        button: true,
+        child: InkWell(
+          onTap: () => showCheckReport(context, report),
+          // A line of text is too small a target on its own.
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: UiSize.control),
+            child: Align(widthFactor: 1, heightFactor: 1, child: text),
+          ),
         ),
       ),
     );

@@ -139,7 +139,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y ninja-build pkg-config libgtk-3-dev \
-            libsecret-1-dev libjsoncpp-dev libayatana-appindicator3-dev
+            libsecret-1-dev libayatana-appindicator3-dev
       - name: Build
         env:
           ARGS: ${{ needs.check.outputs.args }}
@@ -228,6 +228,23 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      # Every release needs the same key, or Android refuses to update the app.
+      # How to make the secrets is in Docs/CODEBASE_REFERENCE.md.
+      - name: Get the signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$PASSWORD" ]; then
+            [ -z "$TAG" ] ||
+              { echo "::error::A release needs the ANDROID_KEYSTORE and ANDROID_KEY_PASSWORD secrets"; exit 1; }
+            echo "::warning::No signing key: this test build can't update an installed release"
+            exit 0
+          fi
+          # -i skips the Windows line ending a piped secret can have. A backslash
+          # is an escape character in a .properties file, so it's doubled.
+          base64 -di <<< "$KEYSTORE" > "$RUNNER_TEMP/release.jks"
+          printf 'storeFile=%s\npassword=%s\n' "$RUNNER_TEMP/release.jks" "${PASSWORD//\\/\\\\}" > android/key.properties
       - name: Build
         env:
           ARGS: ${{ needs.check.outputs.args }}
@@ -236,6 +253,18 @@ jobs:
           flutter build apk --release $ARGS
           mkdir -p dist
           mv build/app/outputs/flutter-apk/app-release.apk dist/repo-updater-android.apk
+      # A tag from before the signing key builds without errors, but with a debug key.
+      - name: Check the APK's key
+        if: env.TAG
+        env:
+          PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          key=$(keytool -exportcert -keystore "$RUNNER_TEMP/release.jks" -alias repo-updater -storepass:env PASSWORD | sha256sum | cut -d ' ' -f 1)
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          certs=$("$apksigner" verify --print-certs dist/repo-updater-android.apk)
+          echo "$certs"
+          [[ "$certs" == *"SHA-256 digest: $key"* ]] ||
+            { echo "::error::The APK isn't signed with the release key"; exit 1; }
       - name: Upload to release
         if: env.TAG
         env:

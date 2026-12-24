@@ -39,16 +39,11 @@ Target currentTarget() => Target(
 Target targetFor(String os) {
   final here = currentTarget();
   if (os == here.os) return here;
-  return Target(os, os == 'android' || os == 'ios' ? 'arm64' : 'x64');
+  return Target(os, os == Os.android || os == Os.ios ? 'arm64' : 'x64');
 }
 
 class AssetPick {
-  const AssetPick({
-    this.asset,
-    this.candidates = const [],
-    this.reason = '',
-    this.os,
-  });
+  const AssetPick({this.asset, this.candidates = const [], this.os});
 
   /// The OS these files were picked for; null when nothing was picked.
   final String? os;
@@ -58,9 +53,6 @@ class AssetPick {
 
   /// Every file that fits this device, best first (for the asset picker).
   final List<Asset> candidates;
-
-  /// One-line reason shown next to "Best match"; empty when nothing fits.
-  final String reason;
 
   /// More than one file fits equally well, so the user has to choose.
   bool get ambiguous => asset == null && candidates.length > 1;
@@ -80,7 +72,7 @@ class AssetPick {
 }
 
 const _osWords = {
-  Os.windows: ['windows', 'win64', 'win32', 'win'],
+  Os.windows: ['windows', 'win'],
   Os.linux: ['linux', 'ubuntu'],
   Os.macos: ['macos', 'macosx', 'darwin', 'osx', 'mac'],
   Os.android: ['android'],
@@ -105,15 +97,35 @@ const _types = {
 /// These can hold a build for any OS, so only the file name can tell.
 const archiveTypes = ['.zip', ...tarTypes];
 
-/// One pattern per CPU, built once: the picker runs for every row.
+/// A CPU this app runs on nowhere, such as RISC-V.
+const otherCpu = 'other';
+
+/// The words a file name uses for each CPU, as regular expressions: the
+/// devices this app runs on, then `x86` (32-bit Intel or AMD) and [otherCpu],
+/// which only release files have. One pattern per CPU, built once: the
+/// picker runs for every row.
 final _archPatterns = {
   for (final MapEntry(:key, :value) in const {
-    'x64': ['x64', 'x86_64', 'amd64', 'win64'],
-    'arm64': ['arm64', 'aarch64', 'arm64-v8a'],
-    'arm': ['armv7', 'armv7a', 'armv7l', 'armeabi', 'armhf'],
+    'x64': ['x64', 'x86[-_]64', 'amd64', 'win64'],
+    'arm64': ['arm64', 'aarch64'],
+    'arm': ['armv[5-7][a-z]*', 'arm32', 'armeabi', 'armel', 'armhf', _goArm],
+    'x86': ['x86(?![-_]64)', 'ia32', 'i[3-6]86', _go386],
+    otherCpu: [
+      'riscv64(gc)?',
+      'ppc64(le|el)?',
+      's390x',
+      'mips(64)?(le|el)?',
+      'loong(arch)?64',
+    ],
   }.entries)
     key: RegExp('(^|[^a-z0-9])(${value.join('|')})([^a-z0-9]|\$)'),
 };
+
+// Go names its 32-bit builds `linux_arm` and `windows_386`. Alone, those
+// words are too common to trust: `arm` is in tool names and means ARM64 on
+// a Mac, and `386` can be a version number.
+const _goArm = '(?<=(linux|android)[-_])arm';
+const _go386 = '(?<=(linux|windows)[-_])386';
 
 /// The words of [name] that can say an OS, trailing digits dropped so
 /// `linux64` and `macos12` count.
@@ -125,25 +137,35 @@ List<String> _osWordsIn(String name) => [
 String? _osOf(String word) =>
     _osWords.entries.where((e) => e.value.contains(word)).firstOrNull?.key;
 
-/// The CPU [fileName] names, or null when it names none or several.
-String? archOf(String fileName) {
+/// Every CPU [fileName] names.
+Set<String> _archsIn(String fileName) {
   final name = fileName.toLowerCase();
-  final named = [
+  return {
     for (final MapEntry(:key, :value) in _archPatterns.entries)
       if (value.hasMatch(name)) key,
-  ];
+  };
+}
+
+/// The CPU [fileName] names, or null when it names none or several.
+String? archOf(String fileName) {
+  final named = _archsIn(fileName);
   return named.length == 1 ? named.single : null;
 }
 
-/// Whether a build for [arch] runs on [here]. Windows and macOS run x64
-/// programs on ARM through emulation, and ARM phones run 32-bit builds;
-/// nothing runs ARM builds on x64.
+/// Whether a build for [arch] runs on [here]. Beyond its own CPU, Windows
+/// runs 32-bit programs, Windows and macOS run x64 programs on ARM through
+/// emulation, and ARM phones run 32-bit ARM builds.
 bool runsOn(String arch, Target here) =>
     arch == here.arch ||
-    (here.arch == 'arm64' &&
-        (arch == 'x64'
-            ? here.os == 'windows' || here.os == 'macos'
-            : arch == 'arm' && here.os == 'android'));
+    switch (arch) {
+      // A Mac has no 32-bit programs, so `x86` in a Mac file's name means
+      // x64, which every Mac runs.
+      'x86' => here.os == Os.windows || here.os == Os.macos,
+      'x64' =>
+        here.arch == 'arm64' && (here.os == Os.windows || here.os == Os.macos),
+      'arm' => here.arch == 'arm64' && here.os == Os.android,
+      _ => false,
+    };
 
 /// A pattern for [fileName] that still fits later releases: the version in
 /// its name becomes a wildcard.
@@ -212,12 +234,7 @@ AssetPick pickAsset(List<Asset> assets, Target target, {String? pattern}) {
     final hits = assets
         .where((a) => re.hasMatch(a.fileName) && typeRank(a) >= 0)
         .toList();
-    return AssetPick(
-      asset: hits.firstOrNull,
-      candidates: hits,
-      reason: hits.isEmpty ? '' : 'matches your pattern $pattern',
-      os: target.os,
-    );
+    return AssetPick(asset: hits.firstOrNull, candidates: hits, os: target.os);
   }
 
   final scored = <(Asset, int)>[];
@@ -229,46 +246,30 @@ AssetPick pickAsset(List<Asset> assets, Target target, {String? pattern}) {
     final ownOs = words.any((w) => _osOf(w) == target.os);
     // An .apk is only ever Android; other types must not name another OS.
     if (!ownOs &&
-        target.os != 'android' &&
+        target.os != Os.android &&
         words.any((w) => _osOf(w) != null || _otherSystems.contains(w))) {
       continue;
     }
-    final ownArch = _archPatterns[target.arch]?.hasMatch(name) ?? false;
-    // A build for another CPU still fits where the system can run it, such
-    // as x64 on an ARM Mac, but ranks below one that names no CPU.
-    final other = ownArch ? null : archOf(a.fileName);
-    final emulated = other != null && runsOn(other, target);
-    final foreign = _archPatterns.entries.any(
-      (e) => e.key != target.arch && e.value.hasMatch(name),
-    );
-    if (!ownArch && !emulated && foreign) continue;
-    scored.add((
-      a,
-      (types.length - rank) * 10 +
-          (ownArch
-              ? 3
-              : emulated
-              ? 0
-              : 1) +
-          (ownOs ? 2 : 0),
-    ));
+    final cpus = _archsIn(name);
+    if (cpus.isNotEmpty && !cpus.any((cpu) => runsOn(cpu, target))) continue;
+    // A build for another CPU that the system can still run, such as x64 on
+    // an ARM Mac, ranks below one that names no CPU.
+    final cpuScore = cpus.contains(target.arch)
+        ? 3
+        : cpus.isEmpty
+        ? 1
+        : 0;
+    scored.add((a, (types.length - rank) * 10 + cpuScore + (ownOs ? 2 : 0)));
   }
   if (scored.isEmpty) return const AssetPick();
   scored.sort((x, y) => y.$2.compareTo(x.$2));
   final candidates = [for (final s in scored) s.$1];
   if (scored.length > 1 && scored[0].$2 == scored[1].$2) {
-    return AssetPick(
-      candidates: candidates,
-      reason: 'several files fit equally',
-      os: target.os,
-    );
+    return AssetPick(candidates: candidates, os: target.os);
   }
-  final best = scored.first.$1;
   return AssetPick(
-    asset: best,
+    asset: candidates.first,
     candidates: candidates,
-    reason:
-        'best match for ${target.os} ${target.arch}: ${types[typeRank(best)]} file',
     os: target.os,
   );
 }

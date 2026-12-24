@@ -59,8 +59,8 @@ void main() {
       700,
       const SettingRow(label: 'From', control: SizedBox(width: 10, height: 10)),
     );
-    // The visible text and the control both answer to the row's label.
-    expect(find.bySemanticsLabel('From'), findsNWidgets(2));
+    // Once: the visible text is left out, since the control carries it.
+    expect(find.bySemanticsLabel('From'), findsOneWidget);
     handle.dispose();
   });
 
@@ -172,7 +172,7 @@ void main() {
       expect(picked, [true, false]);
     });
 
-    testWidgets('screen readers hear one button and the theme in use', (
+    testWidgets('screen readers hear one switch and whether it is on', (
       tester,
     ) async {
       final handle = tester.ensureSemantics();
@@ -180,10 +180,11 @@ void main() {
       expect(
         tester.getSemantics(find.byType(ThemeSwitch)),
         isSemantics(
-          label: 'Theme',
-          value: 'Light',
-          isButton: true,
+          label: 'Dark theme',
+          hasToggledState: true,
+          isToggled: false,
           isFocusable: true,
+          hasTapAction: true,
         ),
       );
       handle.dispose();

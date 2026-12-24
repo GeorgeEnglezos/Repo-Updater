@@ -20,9 +20,6 @@ const checkIntervals = {
   1440: '24 h',
 };
 
-/// Below this a row puts its control under the text.
-const _stackBelow = 520.0;
-
 /// So the controls of a page line up down its right edge.
 const settingControlWidth = 220.0;
 
@@ -68,23 +65,16 @@ class SettingRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.ui;
-    // The control never names itself, so the two can't drift apart.
+    // The control never names itself, so the two can't drift apart. Screen
+    // readers get the name from it alone.
     final control = Semantics(label: label, child: this.control);
     final text = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: UiSpace.xs,
       children: [
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-            color: t.foreground,
-          ),
-        ),
-        if (note != null)
-          Text(note!, style: TextStyle(fontSize: 13, color: t.mutedForeground)),
+        ExcludeSemantics(child: Text(label, style: t.label)),
+        if (note != null) Text(note!, style: t.caption),
       ],
     );
     return Padding(
@@ -93,7 +83,7 @@ class SettingRow extends StatelessWidget {
         vertical: UiSpace.md,
       ),
       child: LayoutBuilder(
-        builder: (context, box) => stacked || box.maxWidth < _stackBelow
+        builder: (context, box) => stacked || box.maxWidth < UiBreak.stackRow
             ? Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -113,8 +103,8 @@ class SettingRow extends StatelessWidget {
   }
 }
 
-/// Light and Dark side by side as one button: a click anywhere flips the
-/// theme, and a green thumb slides to the one in use.
+/// Light and Dark side by side as one switch: a click anywhere flips the
+/// theme, and a filled thumb slides to the one in use.
 class ThemeSwitch extends StatelessWidget {
   const ThemeSwitch({super.key, required this.dark, required this.onChanged});
 
@@ -128,41 +118,30 @@ class ThemeSwitch extends StatelessWidget {
     final t = context.ui;
     const radius = BorderRadius.all(Radius.circular(UiRadius.control));
     const inner = BorderRadius.all(Radius.circular(UiRadius.control - 2));
-    Widget side(String label, IconData icon, bool value) => Expanded(
-      child: TweenAnimationBuilder<Color?>(
-        tween: ColorTween(end: dark == value ? t.onAccent : t.foreground),
-        duration: _slide,
-        builder: (context, color, _) => Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          spacing: UiSpace.xs,
-          children: [
-            Icon(icon, size: 16, color: color),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: color,
-                ),
-              ),
+    Widget side(String label, IconData icon) => Expanded(
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        spacing: UiSpace.xs,
+        children: [
+          Icon(icon, size: UiSize.icon, color: t.foreground),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: t.label,
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
 
     return Semantics(
-      button: true,
-      label: 'Theme',
-      value: dark ? 'Dark' : 'Light',
+      toggled: dark,
+      label: 'Dark theme',
       child: SizedBox(
         // As tall as a one-line list tile, like the page list under it.
-        height: MediaQuery.textScalerOf(
-          context,
-        ).scale(56 + Theme.of(context).visualDensity.baseSizeAdjustment.dy),
+        height: controlHeight(context, 56),
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
@@ -179,7 +158,7 @@ class ThemeSwitch extends StatelessWidget {
                   padding: EdgeInsets.all(focused ? 1 : 2),
                   decoration: BoxDecoration(
                     border: focused
-                        ? Border.all(color: t.accent, width: 2)
+                        ? Border.all(color: t.accent, width: UiSize.thickLine)
                         : Border.all(color: t.outline),
                     borderRadius: radius,
                   ),
@@ -198,18 +177,19 @@ class ThemeSwitch extends StatelessWidget {
                           heightFactor: 1,
                           child: DecoratedBox(
                             decoration: BoxDecoration(
-                              color: t.success,
+                              color: t.selection,
+                              border: Border.all(color: t.foreground),
                               borderRadius: inner,
                             ),
                           ),
                         ),
                       ),
-                      // The value above already says which one is in use.
+                      // The label above already says which one is in use.
                       ExcludeSemantics(
                         child: Row(
                           children: [
-                            side('Light', Icons.light_mode_outlined, false),
-                            side('Dark', Icons.dark_mode_outlined, true),
+                            side('Light', Icons.light_mode_outlined),
+                            side('Dark', Icons.dark_mode_outlined),
                           ],
                         ),
                       ),
@@ -298,11 +278,7 @@ class SettingChoice<T> extends StatelessWidget {
           value: options.containsKey(value) ? value : null,
           dropdownColor: t.card,
           borderRadius: BorderRadius.circular(UiRadius.control),
-          style: TextStyle(
-            fontFamily: UiFont.sans,
-            fontSize: 14,
-            color: t.foreground,
-          ),
+          style: t.body,
           items: [
             for (final MapEntry(:key, value: text) in options.entries)
               DropdownMenuItem(
@@ -489,14 +465,16 @@ List<Widget> scheduleRows(AppState state) {
       control: SettingChoice<int>(
         options: checkIntervals,
         value: s.checkEvery.inMinutes,
-        onChanged: (m) => state.updateSettings(s.copyWith(checkMinutes: m)),
+        onChanged: (m) =>
+            state.updateSettings(state.settings.copyWith(checkMinutes: m)),
       ),
     ),
     SettingSwitch(
       label: 'Check on app start',
       note: 'Catches up on what came out while the app was closed.',
       value: s.checkOnStart,
-      onChanged: (v) => state.updateSettings(s.copyWith(checkOnStart: v)),
+      onChanged: (v) =>
+          state.updateSettings(state.settings.copyWith(checkOnStart: v)),
     ),
   ];
 }
@@ -512,13 +490,14 @@ List<Widget> backgroundRows(AppState state) {
           'Closing the window leaves the app in the tray. While quit, no '
           'checks run.',
       value: s.keepRunning ?? false,
-      onChanged: (v) => state.updateSettings(s.copyWith(keepRunning: v)),
+      onChanged: (v) =>
+          state.updateSettings(state.settings.copyWith(keepRunning: v)),
     ),
     SettingSwitch(
       label: 'Launch at login',
-      note: 'Starts in the tray when you sign in.',
+      note: state.loginProblem ?? 'Starts in the tray when you sign in.',
       value: s.launchAtLogin,
-      onChanged: (v) => state.updateSettings(s.copyWith(launchAtLogin: v)),
+      onChanged: state.setLaunchAtLogin,
     ),
   ];
 }
@@ -534,13 +513,15 @@ List<Widget> maturityRows(AppState state) {
           'turns it off.',
       control: HoursField(
         value: s.maturityHours,
-        onChanged: (h) => state.updateSettings(s.copyWith(maturityHours: h)),
+        onChanged: (h) =>
+            state.updateSettings(state.settings.copyWith(maturityHours: h)),
       ),
     ),
     SettingSwitch(
       label: 'Include pre-releases',
       value: s.includePrereleases,
-      onChanged: (v) => state.updateSettings(s.copyWith(includePrereleases: v)),
+      onChanged: (v) =>
+          state.updateSettings(state.settings.copyWith(includePrereleases: v)),
     ),
   ];
 }

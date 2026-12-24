@@ -5,36 +5,59 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
+import 'package:repo_updater/models/paused_download.dart';
 import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/downloads.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
+import 'package:repo_updater/services/notifications.dart';
+import 'package:repo_updater/services/repo_ref.dart';
 import 'package:repo_updater/services/settings.dart';
-import 'package:repo_updater/services/update_checker.dart';
 
 import '../fixtures.dart';
 
-AppState make(
-  HostApi host, {
-  LibraryStore? store,
-  LibraryData initial = const LibraryData(),
-}) => AppState(
-  store: store,
-  initial: initial,
-  checkerFor: (s) => UpdateChecker(
-    hosts: {Host.github: host},
-    clock: () => fixedNow,
-    window: s.window,
-  ),
-);
+/// Can't copy a library before entries are left out of it.
+class _NoCopyStore extends LibraryStore {
+  _NoCopyStore(super.file, {super.pointer});
+
+  @override
+  Future<LibraryData> keep(File file, LibraryData found) async => found;
+}
+
+class _BrokenStore extends LibraryStore {
+  _BrokenStore(super.file, {super.pointer, super.chosen});
+
+  @override
+  Future<LibraryData> peek(File file) async => throw StateError('boom');
+}
+
+class _FullStore extends LibraryStore {
+  _FullStore() : super(File('library.json'));
+
+  @override
+  Future<bool> save(LibraryData data) async => throw const FileSystemException(
+    'write failed',
+    'library.json',
+    OSError('No space left on device', 28),
+  );
+}
+
+/// Holds every save until [open] completes.
+class _GatedStore extends LibraryStore {
+  _GatedStore(this.open) : super(File('unused'));
+
+  final Future<void> open;
+
+  @override
+  Future<bool> save(LibraryData data) => open.then((_) => true);
+}
 
 void main() {
   test('a release has a file when any chosen platform has one', () {
-    final state = make(
-      FakeHost({}),
-      initial: const LibraryData(
+    final state = stateWith(
+      data: const LibraryData(
         settings: Settings(platforms: ['windows', 'android']),
       ),
     );
@@ -47,7 +70,7 @@ void main() {
   test('pasted links are asked 12 at once and kept in paste order', () async {
     final names = [for (var i = 0; i < 30; i++) 'r$i'];
     final host = CountingHost({for (final n in names) n: repoInfo([])});
-    final state = make(host);
+    final state = stateWith(host: host);
     final report = await state.addLinks(names.map((n) => 'me/$n').join('\n'));
     expect(host.peak, 12);
     expect(report.added, names);
@@ -56,8 +79,8 @@ void main() {
 
   test('links before a group link are added before its repos', () async {
     final info = repoInfo([]);
-    final state = make(
-      FakeHost(
+    final state = stateWith(
+      host: FakeHost(
         {'solo': info, 'grouped': info},
         groups: {
           'acme': ['github.com/acme/grouped'],
@@ -83,12 +106,7 @@ void main() {
             ? throw http.ClientException('refused')
             : http.Response('<html>', 404),
       );
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.forgejo: ForgejoApi(client)},
-          clock: () => fixedNow,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.forgejo: ForgejoApi(client)});
       final report = await state.addLinks(
         'https://git.fern-lab.dev/fern-lab/eden https://blog.example.com/a/b '
         'https://down.example.com/a/b',
@@ -100,15 +118,17 @@ void main() {
         contains('Forgejo or Gitea'),
       );
       // Unreachable unknown server: likely a typo, so not kept.
-      expect(report.failed, contains('https://down.example.com/a/b'));
+      expect(
+        report.failed['https://down.example.com/a/b'],
+        startsWith("Couldn't reach the host."),
+      );
     },
   );
 
   test('search keeps projects with any chosen OS, inside the folder', () {
     const age = Duration(days: 1);
-    final state = make(
-      FakeHost({}),
-      initial: LibraryData(
+    final state = stateWith(
+      data: LibraryData(
         projects: [
           fixtureProject('win', release: rel('v1', age, ['a.exe'])),
           fixtureProject('droid', release: rel('v1', age, ['a.apk'])),
@@ -137,7 +157,7 @@ void main() {
       final host = FakeHost({
         'pixelforge': repoInfo([rel('v2.9.0', const Duration(days: 2))]),
       });
-      final state = make(host);
+      final state = stateWith(host: host);
       final report = await state.addLinks(
         'https://github.com/nova-labs/pixelforge\n'
         'nova-labs/pixelforge\n'
@@ -165,7 +185,7 @@ void main() {
           rel('v1.0', const Duration(days: 2)),
         ], owner: 'fern'),
       });
-      final state = make(host);
+      final state = stateWith(host: host);
       await state.addLinks('Fern/droidshelf');
       expect(state.projects.single.owner, 'fern');
       // The same repo typed in any case is still a duplicate.
@@ -180,7 +200,7 @@ void main() {
       {},
       fail: {'later': const HostError(HostErrorKind.network, 'offline')},
     );
-    final state = make(host);
+    final state = stateWith(host: host);
     final report = await state.addLinks('acme/later', folderId: 'tools');
     expect(report.added, ['later']);
     expect(state.projects.single.folderIds, ['tools']);
@@ -193,9 +213,9 @@ void main() {
       final host = FakeHost({
         'tunebox': repoInfo([rel('v1.0.0', const Duration(days: 3))]),
       });
-      final state = make(
-        host,
-        initial: LibraryData(
+      final state = stateWith(
+        host: host,
+        data: LibraryData(
           projects: [fixtureProject('tunebox', seen: 'v0.9.3')],
         ),
       );
@@ -215,9 +235,9 @@ void main() {
     final host = FakeHost({
       'tunebox': repoInfo([rel('v1.0.0', const Duration(hours: 5))]),
     });
-    final state = make(
-      host,
-      initial: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
+    final state = stateWith(
+      host: host,
+      data: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
     );
     await state.checkAll();
     expect(state.byId('github:acme/tunebox')?.state, ProjectState.maturing);
@@ -234,14 +254,35 @@ void main() {
     );
   });
 
+  test('a wait goes on counting down after the check', () async {
+    var now = fixedNow;
+    final state = stateWith(
+      clock: () => now,
+      host: FakeHost({
+        'tool': repoInfo([
+          rel('v2', const Duration(hours: 5)),
+          rel('v1', const Duration(days: 9)),
+        ]),
+      }),
+      data: LibraryData(projects: [fixtureProject('tool', seen: 'v0')]),
+    );
+    await state.checkAll();
+    final id = state.projects.single.id;
+    expect(state.waitingFor(id)!.note, 'v2 is newer, ready in 19 h');
+    now = now.add(const Duration(hours: 9));
+    expect(state.waitingFor(id)!.note, 'v2 is newer, ready in 10 h');
+    now = now.add(const Duration(days: 1));
+    expect(state.waitingFor(id)!.note, 'v2 is newer, ready at next check');
+  });
+
   test('changes made while a check runs are not overwritten by it', () async {
     final gate = Completer<void>();
     final host = SlowHost(gate, {
       'tunebox': repoInfo([rel('v1.0.0', const Duration(days: 3))]),
     });
-    final state = make(
-      host,
-      initial: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
+    final state = stateWith(
+      host: host,
+      data: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
     );
     final check = state.checkAll();
     final toggle = state.setAutoDownload('github:acme/tunebox', true);
@@ -252,14 +293,56 @@ void main() {
     expect(p.stars, 5, reason: 'fresh host data still lands');
   });
 
+  test('a release found for a project that changed meanwhile counts', () async {
+    final gate = Completer<void>();
+    final info = repoInfo([
+      rel('v1.0.0', const Duration(days: 3)),
+      rel('v1.1.0', const Duration(hours: 5)),
+    ]);
+    final state = stateWith(
+      host: SlowHost(gate, {
+        for (final n in ['moved', 'off', 'on']) n: info,
+      }),
+      data: LibraryData(
+        projects: [
+          fixtureProject('moved', seen: 'v0.9'),
+          fixtureProject('off', seen: 'v0.9'),
+          fixtureProject('on', seen: 'v0.9').copyWith(checksEnabled: false),
+        ],
+      ),
+    );
+    final check = state.checkAll();
+    await pumpEventQueue(); // The host has been asked.
+    final changes = [
+      state.setDownloadFolder('github:acme/moved', 'mine'),
+      state.setChecksEnabled('github:acme/off', false),
+      state.setChecksEnabled('github:acme/on', true),
+    ];
+    gate.complete();
+    await Future.wait([check, ...changes]);
+
+    final moved = state.byId('github:acme/moved')!;
+    expect(moved.downloadFolder, 'mine');
+    expect(moved.state, ProjectState.updateAvailable);
+    expect(moved.latestRelease?.tag, 'v1.0.0');
+    expect(state.waitingFor(moved.id)?.release.tag, 'v1.1.0');
+    expect(state.byId('github:acme/off')!.state, ProjectState.paused);
+    expect(state.waitingFor('github:acme/off'), isNull);
+    expect(
+      state.byId('github:acme/on')!.state,
+      ProjectState.updateAvailable,
+      reason: 'asked again, not left as it was when paused',
+    );
+  });
+
   test('a project removed during a check stays removed', () async {
     final gate = Completer<void>();
     final host = SlowHost(gate, {
       'tunebox': repoInfo([rel('v1.0.0', const Duration(days: 3))]),
     });
-    final state = make(
-      host,
-      initial: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
+    final state = stateWith(
+      host: host,
+      data: LibraryData(projects: [fixtureProject('tunebox', seen: 'v0.9')]),
     );
     final check = state.checkAll();
     await state.remove('github:acme/tunebox');
@@ -270,9 +353,8 @@ void main() {
   });
 
   test('remove ignores the case of the id, like byId', () async {
-    final state = make(
-      FakeHost({}),
-      initial: LibraryData(projects: [fixtureProject('tunebox')]),
+    final state = stateWith(
+      data: LibraryData(projects: [fixtureProject('tunebox')]),
     );
     await state.remove('GitHub:Acme/TuneBox');
     expect(state.projects, isEmpty);
@@ -282,25 +364,185 @@ void main() {
     expect(Settings.fromJson({}).toJson(), const Settings().toJson());
   });
 
+  test(
+    'a README is kept until a check; one that failed is asked again',
+    () async {
+      final fail = {
+        'tunebox': const HostError(
+          HostErrorKind.network,
+          'network error: down',
+        ),
+      };
+      final state = stateWith(
+        host: FakeHost({}, fail: fail, readmes: {'tunebox': '# Tunebox'}),
+        data: LibraryData(projects: [fixtureProject('tunebox')]),
+      );
+      final p = state.projects.single;
+      await expectLater(state.readmeFor(p), throwsA(isA<HostError>()));
+
+      fail.clear();
+      expect(await state.readmeFor(p), '# Tunebox');
+      expect(state.readmeFor(p), same(state.readmeFor(p)));
+    },
+  );
+
+  group('a host that is down', () {
+    const outage = HostError(HostErrorKind.outage, 'host answered 503');
+    late Map<String, HostError> fail;
+    late AppState state;
+
+    setUp(() {
+      fail = {'one': outage, 'two': outage};
+      final info = repoInfo([rel('v1', const Duration(days: 2))]);
+      state = stateWith(
+        host: FakeHost({'one': info, 'two': info}, fail: fail),
+        data: LibraryData(
+          projects: [
+            fixtureProject('one', state: ProjectState.updateAvailable),
+            fixtureProject('two', state: ProjectState.installed),
+          ],
+        ),
+      );
+    });
+
+    test('is said once, with every project left as it was', () async {
+      await state.checkAll();
+      expect(state.projects.map((p) => p.state), [
+        ProjectState.updateAvailable,
+        ProjectState.installed,
+      ]);
+      expect(state.notice, contains('no answer from GitHub.'));
+      expect(state.lastReport?.checked, 0);
+
+      fail.clear();
+      await state.checkAll();
+      expect(state.notice, isNull);
+    });
+
+    test('is not said when it answered for another project', () async {
+      fail.remove('two');
+      await state.checkAll();
+      expect(state.errorFor('github:acme/one')?.kind, HostErrorKind.outage);
+      expect(state.notice, isNull);
+    });
+
+    test('stays dismissed until it has answered in between', () async {
+      await state.checkAll();
+      state.dismissNotice();
+      expect(state.notice, isNull);
+      await state.checkAll();
+      expect(state.notice, isNull);
+
+      fail.clear();
+      await state.checkOne('github:acme/one');
+      fail.addAll({'one': outage, 'two': outage});
+      await state.checkAll();
+      expect(state.notice, isNotNull);
+    });
+
+    test('is not said for one project checked on its own', () async {
+      await state.checkOne('github:acme/one');
+      expect(state.errorFor('github:acme/one')?.kind, HostErrorKind.outage);
+      expect(state.notice, isNull);
+    });
+
+    test('is no news once it answers one project', () async {
+      await state.checkAll();
+      fail.clear();
+      await state.checkOne('github:acme/one');
+      expect(state.notice, isNull);
+    });
+
+    test('is not said while none of its projects are checked', () async {
+      await state.checkAll();
+      await state.setChecksEnabled('github:acme/one', false);
+      expect(state.notice, isNotNull);
+      await state.remove('github:acme/two');
+      expect(state.notice, isNull);
+
+      // A round without it leaves nothing to say when it is back.
+      await state.checkAll();
+      await state.addLinks('https://github.com/acme/two');
+      expect(state.notice, isNull);
+    });
+
+    test('is no longer said once it answered for a new project', () async {
+      await state.checkAll();
+      await state.remove('github:acme/two');
+      fail.remove('two');
+      await state.addLinks('https://github.com/acme/two');
+      expect(state.notice, isNull);
+    });
+  });
+
+  test('hosts are named down together, but not when offline', () async {
+    const names = ['one', 'two', 'three', 'four'];
+    const servers = ['a.dev', 'b.dev', 'c.dev', null];
+    final fail = {
+      for (final n in names) n: const HostError(HostErrorKind.network, 'gone'),
+    };
+    final host = FakeHost({
+      'four': repoInfo([rel('v1', const Duration(days: 2))]),
+    }, fail: fail);
+    final state = stateWith(
+      hosts: () => {Host.github: host, Host.forgejo: host},
+      data: LibraryData(
+        projects: [
+          for (final (i, n) in names.indexed)
+            if (servers[i] case final server?)
+              Project(
+                id: 'forgejo:$server/acme/$n',
+                host: Host.forgejo,
+                server: server,
+                owner: 'acme',
+                name: n,
+                stars: 0,
+                state: ProjectState.upToDate,
+              )
+            else
+              fixtureProject(n),
+        ],
+      ),
+    );
+
+    await state.checkAll();
+    expect(state.notice, isNull, reason: 'nothing at all was reached');
+
+    fail.remove('four');
+    await state.checkAll();
+    expect(state.notice, contains('from a.dev, b.dev and c.dev. '));
+  });
+
   test('a check that blows up ends cleanly with a notice', () async {
-    final state = make(
-      ThrowingHost(),
-      initial: LibraryData(projects: [fixtureProject('tunebox')]),
+    final state = stateWith(
+      host: ThrowingHost(),
+      data: LibraryData(projects: [fixtureProject('tunebox')]),
     );
     await state.checkAll();
     expect(state.checking, isFalse);
-    expect(state.notice, contains('stopped unexpectedly'));
+    expect(state.notice, startsWith('The check stopped unexpectedly. '));
+  });
+
+  test('a save that finds the disk full says so', () async {
+    final state = stateWith(store: _FullStore());
+    await state.createFolder('First');
+    expect(state.notice, contains('Not enough free space'));
+    expect(state.notice, isNot(contains('Exception')));
   });
 
   test('a failed save becomes a notice and later saves still work', () async {
     final dir = Directory.systemTemp.createTempSync('repo_updater_fail');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final file = File(p.join(dir.path, 'library.json'));
     final blocker = Directory('${file.path}.tmp')..createSync();
-    final state = make(FakeHost({}), store: LibraryStore(file));
+    final state = stateWith(store: LibraryStore(file));
 
     await state.createFolder('First');
-    expect(state.notice, contains('Could not save'));
+    expect(
+      state.notice,
+      startsWith('Could not save the library in ${dir.path}. '),
+    );
+    expect(state.notice, isNot(contains('Exception')));
 
     blocker.deleteSync();
     await state.createFolder('Second');
@@ -319,19 +561,14 @@ void main() {
       a = p.join(dir.path, 'a');
       b = p.join(dir.path, 'b');
     });
-    tearDown(() => dir.deleteSync(recursive: true));
+    tearDown(() => deleteWhenFree(dir));
 
     File libraryIn(String root) => File(p.join(root, LibraryStore.fileName));
 
-    AppState inA({String chosen = ''}) => AppState(
+    AppState inA({String chosen = ''}) => stateWith(
       store: LibraryStore(libraryIn(a), pointer: pointer, chosen: chosen),
       defaultDownloadRoot: a,
-      initial: LibraryData(projects: [fixtureProject('mine')]),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {Host.github: FakeHost({})},
-        clock: () => fixedNow,
-        window: s.window,
-      ),
+      data: LibraryData(projects: [fixtureProject('mine')]),
     );
 
     test('a new download folder takes the library with it', () async {
@@ -343,6 +580,41 @@ void main() {
         ['mine'],
       );
       expect(pointer.readAsStringSync(), b);
+    });
+
+    test('a move that fails is finished by a later save', () async {
+      final state = inA();
+      await state.finishSetup();
+      final before = libraryIn(a).readAsStringSync();
+      // The library can't be written, then only its place can't be noted.
+      final blocker = Directory('${libraryIn(b).path}.tmp')
+        ..createSync(recursive: true);
+      await Future.wait([
+        state.updateSettings(state.settings.copyWith(downloadFolder: b)),
+        state.createFolder('One'),
+      ]);
+      expect(state.notice, contains('Could not save'));
+      expect(pointer.existsSync(), isFalse);
+      expect(libraryIn(a).readAsStringSync(), before);
+
+      blocker.deleteSync();
+      final inTheWay = Directory(pointer.path)..createSync();
+      await state.createFolder('Two');
+      expect(state.notice, contains('could not be remembered'));
+      expect(state.notice, isNot(contains('Could not save')));
+      inTheWay.deleteSync();
+
+      await state.createFolder('Three');
+      expect(pointer.readAsStringSync(), b);
+      expect(
+        (await LibraryStore(libraryIn(b)).load()).folders.map((f) => f.name),
+        ['One', 'Two', 'Three'],
+      );
+      expect(
+        Directory(b).listSync(),
+        hasLength(1),
+        reason: 'its own library is not backed up as another one',
+      );
     });
 
     test("using a folder's library replaces this one, untouched", () async {
@@ -363,19 +635,55 @@ void main() {
       expect(libraryIn(a).existsSync(), isTrue, reason: 'the old one stays');
     });
 
+    test('each library keeps its own paused download of a project', () async {
+      PausedDownload pausedIn(String root) {
+        final file = p.join(root, 'mine', 'a.zip');
+        File('$file$partSuffix')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('12');
+        return PausedDownload(
+          projectId: fixtureProject('mine').id,
+          tag: 'v1',
+          asset: const Asset(fileName: 'a.zip', sizeBytes: 4),
+          file: file,
+        );
+      }
+
+      for (final root in [a, b]) {
+        await LibraryStore(libraryIn(root)).save(
+          LibraryData(
+            projects: [fixtureProject('mine')],
+            downloads: [pausedIn(root)],
+          ),
+        );
+      }
+      final before = libraryIn(a).readAsStringSync();
+      final loginItem = <bool>[];
+      final state = stateWith(
+        store: LibraryStore(libraryIn(a), pointer: pointer),
+        defaultDownloadRoot: a,
+        setLoginItem: (on) async {
+          loginItem.add(on);
+          return on;
+        },
+      );
+      await state.load();
+      expect(await state.useLibraryIn(b), isTrue);
+      expect(loginItem, isEmpty, reason: "a library is not the user's switch");
+      await state.createFolder('New');
+      final saved = (await LibraryStore(libraryIn(b)).load()).downloads;
+      expect(saved.map((d) => d.file), [p.join(b, 'mine', 'a.zip')]);
+      expect(libraryIn(a).readAsStringSync(), before);
+    });
+
     test('a library missing at start is never saved over', () async {
-      final state = AppState(
+      final state = stateWith(
         store: LibraryStore(libraryIn(b), pointer: pointer, chosen: b),
         defaultDownloadRoot: a,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: FakeHost({})},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
       );
       await state.load();
       expect(state.firstRun, isFalse);
-      expect(state.notice, contains('No library found'));
+      expect(state.savingHeld, contains('No library was found'));
 
       // The drive comes back while the app runs.
       await LibraryStore(
@@ -386,40 +694,267 @@ void main() {
       await state.flush();
       expect(libraryIn(b).readAsStringSync(), before);
       expect(await state.libraryIn(b), fixtureProjects.length);
+      expect(libraryIn(a).existsSync(), isFalse, reason: 'nor moved');
+      expect(state.settings.downloadFolder, b);
+      expect(state.savingHeld, isNotNull);
+
+      final c = p.join(dir.path, 'c');
+      await state.updateSettings(state.settings.copyWith(downloadFolder: c));
+      expect(state.savingHeld, isNull, reason: 'saved there from now on');
+      expect(libraryIn(c).existsSync(), isTrue);
     });
+
+    test('looking for a library in a folder changes nothing there', () async {
+      final state = inA();
+      for (final (content, count) in [
+        ('{not json', null),
+        ('{"projects":[{"id":"x"}]}', 0),
+      ]) {
+        final file = libraryIn(b)
+          ..createSync(recursive: true)
+          ..writeAsStringSync(content);
+        expect(await state.libraryIn(b), count);
+        expect(Directory(b).listSync().map((f) => f.path), [file.path]);
+        expect(file.readAsStringSync(), content);
+      }
+    });
+
+    test('a save right after a switch keeps what could not be read', () async {
+      const content = '{"projects":[{"id":"x"}]}';
+      libraryIn(b)
+        ..createSync(recursive: true)
+        ..writeAsStringSync(content);
+      final state = stateWith(
+        store: _NoCopyStore(libraryIn(a), pointer: pointer),
+        defaultDownloadRoot: a,
+      );
+      await state.finishSetup();
+      late final Future<void> save;
+      var asked = false;
+      state.addListener(() {
+        if (asked) return;
+        asked = true;
+        save = state.createFolder('Early');
+      });
+      expect(await state.useLibraryIn(b), isTrue);
+      await save;
+      await state.flush();
+      expect(libraryIn(b).readAsStringSync(), content);
+    });
+
+    test('a switch that cannot be remembered is told plainly', () async {
+      final state = inA();
+      await state.finishSetup();
+      await LibraryStore(libraryIn(b)).save(fullLibrary);
+      final inTheWay = Directory(pointer.path)..createSync();
+      expect(await state.useLibraryIn(b), isTrue);
+      expect(state.notice, contains('could not be remembered'));
+      expect(state.notice, isNot(contains('Exception')));
+
+      inTheWay.deleteSync();
+      await state.createFolder('Next');
+      expect(pointer.readAsStringSync(), b);
+    });
+
+    test('a library that cannot be opened is not switched to', () async {
+      final state = inA();
+      await state.finishSetup();
+      final file = libraryIn(b)
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{not json');
+      expect(await state.useLibraryIn(b), isFalse);
+      expect(state.projects.map((x) => x.name), ['mine']);
+      expect(state.settings.downloadFolder, '');
+      expect(state.notice, contains('damaged'));
+      expect(state.notice, contains('Your current library stays open.'));
+      expect(Directory(b).listSync().single.path, file.path);
+      expect(file.readAsStringSync(), '{not json');
+
+      // Gone between the question and the answer.
+      file.deleteSync();
+      expect(await state.useLibraryIn(b), isFalse);
+      expect(state.projects.map((x) => x.name), ['mine']);
+      expect(state.notice, contains('no longer there'));
+    });
+
+    test('one whose drive was off at start is copied and told', () async {
+      final state = inA();
+      await state.load();
+      expect(state.firstRun, isTrue);
+
+      await LibraryStore(libraryIn(a)).save(fullLibrary);
+      final before = libraryIn(a).readAsStringSync();
+      await state.finishSetup();
+      final copy = Directory(a).listSync().whereType<File>().singleWhere(
+        (f) => f.path.contains('.backup-'),
+      );
+      expect(copy.readAsStringSync(), before);
+      expect(state.notice, contains(p.basename(copy.path)));
+    });
+
+    test('two things to say about a load are both said', () async {
+      final legacy = File(p.join(dir.path, LibraryStore.fileName))
+        ..writeAsStringSync('{"projects":[{"id":"x"}]}');
+      await LibraryStore(libraryIn(b)).save(fullLibrary);
+      final state = stateWith(
+        store: await LibraryStore.inDownloadFolder(
+          pointer: pointer,
+          legacy: legacy,
+          defaultRoot: b,
+        ),
+        defaultDownloadRoot: b,
+      );
+      await state.load();
+      expect(state.notice, contains('could not be read'));
+      expect(state.notice, contains('A library was already in $b'));
+    });
+  });
+
+  group('a library that did not load', () {
+    late Directory dir;
+    late File file;
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('repo_updater_unread');
+      file = File(p.join(dir.path, LibraryStore.fileName));
+    });
+    tearDown(() => deleteWhenFree(dir));
+
+    Future<AppState> opened(File file, {bool background = false}) async {
+      final state = stateWith(
+        store: LibraryStore(file, retryWait: Duration.zero),
+        background: background,
+      );
+      await state.load();
+      expect(state.projects, isEmpty);
+      expect(state.firstRun, isFalse);
+      return state;
+    }
+
+    test('because it is in use is never saved over', () async {
+      await LibraryStore(file).save(fullLibrary);
+      final before = file.readAsStringSync();
+      final state = await opened(HeldFile(file.path));
+      expect(state.savingHeld, contains(file.path));
+      expect(state.savingHeld, contains('Nothing you change is being saved'));
+
+      await state.createFolder('New');
+      await state.checkAll();
+      expect(file.readAsStringSync(), before);
+    });
+
+    test('because it is damaged is kept, and the user hears where', () async {
+      file.writeAsStringSync('{not json');
+      final state = await opened(file);
+      final kept = dir.listSync().single.path;
+      expect(state.notice, contains(kept));
+      expect(state.savingHeld, isNull);
+
+      await state.createFolder('New');
+      expect(File(kept).readAsStringSync(), '{not json');
+      expect((await LibraryStore(file).load()).folders.single.name, 'New');
+    });
+
+    test('and could not be set aside is never saved over', () async {
+      file.writeAsStringSync('{not json');
+      final state = await opened(HeldFile(file.path, refusals: 0));
+      expect(state.savingHeld, contains(file.path));
+      await state.createFolder('New');
+      expect(file.readAsStringSync(), '{not json');
+    });
+
+    // Its notice has no screen: the app says it when it opens.
+    test('is left for the app by a background check', () async {
+      file.writeAsStringSync('{not json');
+      final state = await opened(file, background: true);
+      await state.checkAll();
+      expect(file.readAsStringSync(), '{not json');
+      expect(dir.listSync(), hasLength(1));
+    });
+  });
+
+  test('background checks tell nothing while the library is held', () async {
+    final dir = Directory.systemTemp.createTempSync('repo_updater_quiet');
+    addTearDown(() => deleteWhenFree(dir));
+    final file = File(p.join(dir.path, LibraryStore.fileName));
+    final v2 = rel('v2', const Duration(days: 9));
+    await LibraryStore(file).save(
+      LibraryData(
+        projects: [fixtureProject('tool', seen: 'v1', release: v2)],
+      ),
+    );
+    final sent = <String>[];
+    Future<void> run() async {
+      final state = stateWith(
+        store: LibraryStore(file),
+        background: true,
+        host: FakeHost({
+          'tool': repoInfo([v2]),
+        }),
+        notify: (note) async => sent.add(note.title),
+      );
+      await state.load();
+      expect(state.projects, hasLength(1));
+      await state.autoCheck();
+    }
+
+    final whole = file.readAsStringSync();
+    file.writeAsStringSync(
+      whole.replaceFirst('"projects": [', '"projects": [{"id": "x"},'),
+    );
+    await run();
+    await run();
+    expect(sent, isEmpty);
+
+    // Once the app has dealt with the file, it is told once.
+    file.writeAsStringSync(whole);
+    await run();
+    await run();
+    expect(sent, hasLength(1));
+    expect(
+      dir.listSync(),
+      hasLength(1),
+      reason: 'its own library, not one to copy first',
+    );
   });
 
   test('unreadable saved entries are backed up and reported', () async {
     final dir = Directory.systemTemp.createTempSync('repo_updater_skip');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final file = File(p.join(dir.path, 'library.json'))
       ..writeAsStringSync(
         '{"projects":[{"id":"x","host":"github","owner":"o","name":"x"},'
         '{"id":"y","host":"sourcehut","owner":"o","name":"y"}]}',
       );
-    final state = make(FakeHost({}), store: LibraryStore(file));
+    final state = stateWith(store: LibraryStore(file));
     await state.load();
-    expect(state.notice, contains('could not be read'));
+    expect(state.notice, startsWith('1 saved entry could not be read and was'));
     final backup = dir.listSync().whereType<File>().where(
       (f) => f.path.contains('.backup-'),
     );
     expect(backup.single.readAsStringSync(), contains('sourcehut'));
   });
 
-  test('deleting a folder removes the projects only it holds', () async {
-    final state = make(
-      FakeHost({}),
-      initial: LibraryData(folders: fixtureFolders, projects: fixtureProjects),
+  test('deleting a folder keeps its projects', () async {
+    final state = stateWith(
+      data: LibraryData(folders: fixtureFolders, projects: fixtureProjects),
     );
     await state.deleteFolder('tools');
     expect(state.folders.map((f) => f.id), ['games']);
-    expect(state.byId('github:acme/agentdeck'), isNull);
+    expect(state.byId('github:acme/agentdeck')?.folderIds, isEmpty);
     expect(state.byId('github:acme/emuhub')?.folderIds, ['games']);
+  });
+
+  test('renaming a folder keeps its projects and its place', () async {
+    final state = stateWith(data: fullLibrary);
+    final before = [for (final p in state.inFolder('tools')) p.id];
+    await state.renameFolder('tools', '  Work ');
+    expect(state.folders.map((f) => f.name), ['Work', 'Games']);
+    expect([for (final p in state.inFolder('tools')) p.id], before);
   });
 
   test('removing a project leaves the other one in its folder', () async {
     final dir = Directory.systemTemp.createTempSync('pin_folder');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final first = fixtureProject('app', owner: 'one');
     final second = fixtureProject(
       'app',
@@ -427,47 +962,288 @@ void main() {
       downloaded: 'v1',
       release: rel('v1', const Duration(days: 2)),
     );
-    final state = make(
-      FakeHost({}),
-      initial: LibraryData(
+    final state = stateWith(
+      data: LibraryData(
         projects: [first, second],
         settings: Settings(downloadFolder: dir.path),
       ),
     );
     final before = state.defaultFolderFor(second);
-    final part = File(
-      p.join(state.defaultFolderFor(first), 'app-x64-setup.exe.part'),
-    )..createSync(recursive: true);
     final withFile = state.byId(first.id)!;
     await state.remove(withFile.id);
 
     expect(state.folderFor(state.byId(second.id)!), before);
-    expect(part.existsSync(), isTrue, reason: 'no release, so not its part');
   });
 
-  test('removing a project drops its half-downloaded files', () async {
+  test('a portable app with no download left keeps its folder too', () async {
+    final root = p.join(Directory.systemTemp.path, 'ru-named');
+    final first = fixtureProject('app', owner: 'one');
+    final second = fixtureProject('app', owner: 'two').copyWith(
+      app: InstalledApp(
+        kind: AppKind.portable,
+        version: 'v1',
+        folder: p.join(root, 'two-app', 'app'),
+      ),
+    );
+    final state = stateWith(
+      defaultDownloadRoot: root,
+      data: LibraryData(projects: [first, second]),
+    );
+    final before = state.folderFor(second);
+    await state.remove(first.id);
+    expect(state.folderFor(state.byId(second.id)!), before);
+    expect(state.misplaced, isEmpty);
+  });
+
+  test('removing a project empties the folder it had, not a new one', () async {
+    final root = Directory.systemTemp.createTempSync('ru-emptied');
+    addTearDown(() => deleteWhenFree(root));
+    final first = fixtureProject('app', owner: 'one');
+    final state = stateWith(
+      defaultDownloadRoot: root.path,
+      data: LibraryData(
+        projects: [
+          first,
+          fixtureProject('app', owner: 'two'),
+        ],
+      ),
+    );
+    final own = Directory(state.folderFor(first))..createSync();
+    await state.remove(first.id, deleteFiles: true);
+    expect(own.existsSync(), isFalse);
+  });
+
+  test(
+    'removing a project mid-install leaves its files and app alone',
+    () async {
+      final root = Directory.systemTemp.createTempSync('ru-mid-install');
+      addTearDown(() => deleteWhenFree(root));
+      final file = File(p.join(root.path, 'app', 'app.msi'))
+        ..createSync(recursive: true);
+      final unpacked = Directory(p.join(root.path, 'app', 'app'))..createSync();
+      final project = fixtureProject('app').copyWith(
+        downloadedFile: file.path,
+        downloadedTag: 'v1',
+        app: InstalledApp(
+          kind: AppKind.portable,
+          version: 'v0',
+          folder: unpacked.path,
+        ),
+      );
+      final ran = <String>[];
+      final state = stateWith(
+        data: LibraryData(
+          projects: [project],
+          settings: Settings(downloadFolder: root.path),
+        ),
+        installs: InstallService(
+          os: 'linux',
+          run: (exe, args, {environment}) {
+            ran.add(exe);
+            return exe == 'gio'
+                ? Future.value(ProcessResult(0, 0, '', ''))
+                : Completer<ProcessResult>().future;
+          },
+        ),
+      );
+      state.installs.start(
+        InstallRequest(
+          projectId: project.id,
+          projectName: 'app',
+          tag: 'v1',
+          file: file.path,
+          folder: file.parent.path,
+          kind: AppKind.installer,
+          type: InstallerType.deb,
+        ),
+      );
+      expect(state.isInstalling(project), isTrue);
+      await state.remove(project.id, deleteFiles: true, deleteApp: true);
+      expect(state.projects, isEmpty);
+      expect(file.existsSync(), isTrue);
+      expect(ran, isNot(contains('gio')));
+    },
+  );
+
+  for (final (how, exitCode) in [('works', 0), ('fails', 1)]) {
+    test('an install that $how after its project left says nothing', () async {
+      final ends = Completer<ProcessResult>();
+      final notes = <Note>[];
+      final project = fixtureProject('app', downloaded: 'v1');
+      final state = stateWith(
+        data: LibraryData(projects: [project]),
+        notify: (n) async => notes.add(n),
+        installs: InstallService(
+          os: 'linux',
+          run: (exe, args, {environment}) => ends.future,
+        ),
+      );
+      state.installs.start(
+        InstallRequest(
+          projectId: project.id,
+          projectName: 'app',
+          tag: 'v1',
+          file: 'app.deb',
+          folder: 'dl',
+          kind: AppKind.installer,
+          type: InstallerType.deb,
+        ),
+      );
+      await state.remove(project.id);
+      ends.complete(ProcessResult(0, exitCode, '', ''));
+      await until(() => !state.isInstalling(project));
+      await Future<void>.delayed(Duration.zero);
+      expect(state.projects, isEmpty);
+      expect(notes, isEmpty);
+      expect(state.notice, isNull);
+    });
+  }
+
+  test('half-finished files no download owns go at the start', () async {
+    final dir = Directory.systemTemp.createTempSync('orphans');
+    addTearDown(() => deleteWhenFree(dir));
+    File file(String folder, String name) =>
+        File(p.join(dir.path, folder, name))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('x');
+    final own = fixtureProject('app');
+    final chosen = fixtureProject(
+      'chosen',
+    ).copyWith(downloadFolder: p.join(dir.path, 'mine'));
+    final orphans = [
+      file('app', 'app-1.zip.repo-updater.part'),
+      file('mine', 'a.zip.repo-updater.part'),
+    ];
+    final kept = [
+      file('app', 'app-2.zip.repo-updater.part'),
+      file('app', 'app-1.zip'),
+      // Another program's, like yt-dlp's or a browser's.
+      file('app', 'video.mp4.part'),
+      file('app', 'app-1.zip.part'),
+      file('mine', 'a.zip.part'),
+    ];
+    final state = stateWith(
+      defaultDownloadRoot: dir.path,
+      data: LibraryData(
+        projects: [own, chosen],
+        downloads: [
+          PausedDownload(
+            projectId: own.id,
+            tag: 'v2',
+            asset: const Asset(fileName: 'app-2.zip', sizeBytes: 9),
+            file: p.join(dir.path, 'app', 'app-2.zip'),
+          ),
+        ],
+      ),
+    );
+    await state.clearOrphans();
+    expect(orphans.where((f) => f.existsSync()), isEmpty);
+    expect(kept.where((f) => !f.existsSync()), isEmpty);
+  });
+
+  test(
+    'Clean up offers half-finished files, but no download of its own',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('parts-clean');
+      addTearDown(() => deleteWhenFree(dir));
+      String file(String name) =>
+          (File(p.join(dir.path, 'tool', name))
+                ..createSync(recursive: true)
+                ..writeAsStringSync('x'))
+              .path;
+      final paused = file('app-2.zip.repo-updater.part');
+      final orphan = file('app-1.zip.repo-updater.part');
+      final foreign = file('app-1.zip.part');
+      final own = fixtureProject('tool');
+      final state = stateWith(
+        defaultDownloadRoot: dir.path,
+        data: LibraryData(
+          projects: [own],
+          downloads: [
+            PausedDownload(
+              projectId: own.id,
+              tag: 'v2',
+              asset: const Asset(fileName: 'app-2.zip', sizeBytes: 9),
+              file: p.join(dir.path, 'tool', 'app-2.zip'),
+            ),
+          ],
+        ),
+      );
+      final found = await state.leftovers();
+      expect(found.map((l) => l.path).toSet(), {orphan, foreign});
+      expect(await state.deleteLeftovers([paused]), [paused]);
+      expect(File(paused).existsSync(), isTrue);
+    },
+  );
+
+  test('Clean up stops when the library could not be read', () async {
+    final state = AppState(
+      checkerFor: (_) => throw UnimplementedError(),
+      libraryLost: true,
+    );
+    // Every download would look like no project's.
+    await expectLater(state.leftovers(), throwsStateError);
+  });
+
+  test('a library that fails to load never stops the app', () async {
+    final dir = Directory.systemTemp.createTempSync('load-fails');
+    addTearDown(() => deleteWhenFree(dir));
+    final chosen = p.join(dir.path, 'chosen');
+    final file = File(p.join(chosen, LibraryStore.fileName));
+    final state = AppState(
+      checkerFor: (_) => throw UnimplementedError(),
+      defaultDownloadRoot: p.join(dir.path, 'default'),
+      store: _BrokenStore(
+        file,
+        pointer: File(p.join(dir.path, 'pointer.txt')),
+        chosen: chosen,
+      ),
+    );
+    await state.load();
+    expect(state.firstRun, isFalse, reason: 'no setup over a real library');
+    expect(state.savingHeld, contains(file.path));
+    await state.createFolder('New');
+    expect(
+      dir.listSync(recursive: true),
+      isEmpty,
+      reason: 'an empty library must not take the place of the real one',
+    );
+  });
+
+  test('removing a project drops only its own half-finished files', () async {
     final dir = Directory.systemTemp.createTempSync('parts');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final project = fixtureProject(
       'app',
       release: rel('v1', const Duration(days: 2)),
-    );
-    final state = make(
-      FakeHost({}),
-      initial: LibraryData(
-        projects: [project],
-        settings: Settings(downloadFolder: dir.path),
+    ).copyWith(downloadFolder: dir.path);
+    final other = fixtureProject('other').copyWith(downloadFolder: dir.path);
+    File file(String name) =>
+        File(p.join(dir.path, name))..writeAsStringSync('x');
+    final own = file('app-x64-setup.exe.repo-updater.part');
+    final foreign = file('app-x64-setup.exe.part');
+    final others = file('other.zip.repo-updater.part');
+    final state = stateWith(
+      data: LibraryData(
+        projects: [project, other],
+        downloads: [
+          PausedDownload(
+            projectId: other.id,
+            tag: 'v1',
+            asset: const Asset(fileName: 'other.zip', sizeBytes: 9),
+            file: p.join(dir.path, 'other.zip'),
+          ),
+        ],
       ),
     );
-    final part = File(
-      p.join(state.folderFor(project), 'app-x64-setup.exe.part'),
-    )..createSync(recursive: true);
     await state.remove(project.id);
-    expect(part.existsSync(), isFalse);
+    await until(() => !own.existsSync());
+    expect(foreign.existsSync(), isTrue);
+    expect(others.existsSync(), isTrue);
   });
 
   test('new folders get unique ids', () async {
-    final state = make(FakeHost({}));
+    final state = stateWith();
     expect(await state.createFolder('My Tools'), 'my-tools');
     expect(await state.createFolder('My Tools'), 'my-tools-2');
     // A name with no Latin letters still gets a usable id.
@@ -475,19 +1251,36 @@ void main() {
     expect(await state.createFolder('Εργαλεία'), 'folder-2');
   });
 
+  test('no two folders share a name, and none is without one', () async {
+    final state = stateWith(data: fullLibrary);
+    await state.createFolder('tools');
+    await state.createFolder(' TOOLS ');
+    await state.createFolder('  ');
+    expect(
+      [for (final f in state.folders.skip(2)) f.name],
+      ['tools 2', 'TOOLS 3', 'Folder'],
+    );
+    for (final bad in ['  ', 'games', ' GAMES ']) {
+      await state.renameFolder('tools', bad);
+      expect(state.folderById('tools')!.name, 'Tools', reason: bad);
+    }
+    await state.renameFolder('tools', 'TOOLS');
+    expect(state.folderById('tools')!.name, 'TOOLS');
+  });
+
   test('every change is saved and survives a restart', () async {
     final dir = Directory.systemTemp.createTempSync('repo_updater_state');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final file = File(p.join(dir.path, 'library.json'));
     final host = FakeHost({
       'pixelforge': repoInfo([rel('v1', const Duration(days: 2))]),
     });
 
-    final first = make(host, store: LibraryStore(file));
+    final first = stateWith(host: host, store: LibraryStore(file));
     await first.addLinks('acme/pixelforge');
     await first.setAutoDownload('github:acme/pixelforge', true);
 
-    final again = make(host, store: LibraryStore(file));
+    final again = stateWith(host: host, store: LibraryStore(file));
     await again.load();
     expect(again.byId('github:acme/pixelforge')?.autoDownload, isTrue);
   });
@@ -504,14 +1297,15 @@ void main() {
         ],
       },
     );
-    final state = make(
-      host,
-      initial: LibraryData(projects: [fixtureProject('tunebox')]),
+    final state = stateWith(
+      host: host,
+      data: LibraryData(projects: [fixtureProject('tunebox')]),
     );
 
     final report = await state.addLinks('https://github.com/acme');
 
     expect(report.added, ['fresh']);
+    expect(report.joined, 1);
     final folder = state.folders.single;
     expect(folder.name, 'acme');
     expect(folder.source, FolderSource.githubList);
@@ -529,7 +1323,7 @@ void main() {
 
   test('group folders survive a save and load', () async {
     final dir = Directory.systemTemp.createTempSync('group');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final store = LibraryStore(File(p.join(dir.path, 'library.json')));
     final host = FakeHost(
       {
@@ -539,15 +1333,29 @@ void main() {
         'acme': ['https://github.com/acme/fresh'],
       },
     );
-    await make(host, store: store).addLinks('https://github.com/acme');
+    await stateWith(
+      host: host,
+      store: store,
+    ).addLinks('https://github.com/acme');
 
     final loaded = await store.load();
     expect(loaded.folders.single.source, FolderSource.githubList);
     expect(loaded.projects.single.folderIds, [loaded.folders.single.id]);
   });
 
+  test('a group too large to read whole says so', () async {
+    final state = stateWith(
+      host: _EndlessGroup({
+        'one': repoInfo([rel('v1', const Duration(days: 2))]),
+      }),
+    );
+    final report = await state.addLinks('https://github.com/orgs/acme');
+    expect(report.added, ['one']);
+    expect(state.notice, contains('acme is too large'));
+  });
+
   test('a group that cannot be listed or is empty makes no folder', () async {
-    final state = make(FakeHost({}, groups: {'empty': []}));
+    final state = stateWith(host: FakeHost({}, groups: {'empty': []}));
     final report = await state.addLinks(
       'https://github.com/ghost https://github.com/empty',
     );
@@ -610,9 +1418,9 @@ void main() {
           'acme': ['https://github.com/acme/tunebox'],
         },
       );
-      final state = make(
-        host,
-        initial: LibraryData(projects: [fixtureProject('tunebox')]),
+      final state = stateWith(
+        host: host,
+        data: LibraryData(projects: [fixtureProject('tunebox')]),
       );
       await state.addLinks('https://github.com/Acme');
       await state.addLinks('https://github.com/acme');
@@ -632,19 +1440,14 @@ void main() {
       },
       groups: {
         'acme': [for (final n in names) 'https://github.com/acme/$n'],
+        'other': ['https://github.com/other/c'],
       },
     );
 
     test('adds what the group gained, and only that', () async {
       final host = hostWith(['a']);
       var current = host;
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks(link);
       final id = state.folders.single.id;
       expect(await state.syncFolder(id), 'Already up to date');
@@ -657,13 +1460,7 @@ void main() {
 
     test('one repo reads as singular', () async {
       var current = hostWith(['a']);
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks(link);
       current = hostWith(['a', 'b']);
       expect(await state.syncFolder(state.folders.single.id), '1 repo added');
@@ -671,13 +1468,7 @@ void main() {
 
     test('a repo already in the library joins instead of doubling', () async {
       var current = hostWith(['a']);
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks('$link https://github.com/acme/b');
       final id = state.folders.single.id;
       expect(state.inFolder(id), hasLength(1));
@@ -690,13 +1481,7 @@ void main() {
 
     test('a repo gone from the group stays in the folder', () async {
       var current = hostWith(['a', 'b']);
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks(link);
       current = hostWith(['a']);
       final id = state.folders.single.id;
@@ -705,7 +1490,7 @@ void main() {
     });
 
     test('a repo taken out stays out, until it is put back', () async {
-      final state = make(hostWith(['a', 'b']));
+      final state = stateWith(host: hostWith(['a', 'b']));
       await state.addLinks(link);
       final id = state.folders.single.id;
       final b = state.inFolder(id).last.id;
@@ -727,7 +1512,7 @@ void main() {
             'acme': ['https://github.com/Acme/A'],
           },
         );
-        final state = make(host);
+        final state = stateWith(host: host);
         await state.addLinks('https://github.com/acme/a');
         await state.addLinks(link);
         final id = state.folders.single.id;
@@ -740,13 +1525,7 @@ void main() {
 
     test('a group that emptied is up to date, not an error', () async {
       var current = hostWith(['a']);
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks(link);
       current = hostWith([]);
       final id = state.folders.single.id;
@@ -756,15 +1535,15 @@ void main() {
 
     test('another group with the same name leaves the link alone', () async {
       const other = 'https://github.com/other';
-      final state = make(
-        FakeHost(
+      final state = stateWith(
+        host: FakeHost(
           {'a': one},
           groups: {
             'acme': ['https://github.com/acme/a'],
           },
           groupName: 'Tools',
         ),
-        initial: const LibraryData(
+        data: const LibraryData(
           folders: [
             Folder(
               id: 'f',
@@ -777,10 +1556,87 @@ void main() {
       );
       await state.addLinks(link);
       expect(state.folderById('f')?.linkedRef, other);
+      expect(state.inFolder('f'), isEmpty);
+      final own = state.folders.last;
+      expect((own.name, own.linkedRef), ('Tools 2', link));
+      expect(state.inFolder(own.id), hasLength(1));
+    });
+
+    test('a renamed folder is found by any spelling of its link', () async {
+      final state = stateWith(host: hostWith(['a']));
+      await state.addLinks('github.com/acme');
+      final id = state.folders.single.id;
+      await state.renameFolder(id, 'Work');
+      for (final spelling in [
+        'github.com/acme',
+        'https://github.com/acme',
+        'https://github.com/acme/',
+        'https://www.github.com/acme',
+        'https://GitHub.com/acme',
+        'https://github.com/orgs/acme/repositories',
+      ]) {
+        await state.addLinks(spelling);
+        expect(state.folders.map((f) => f.name), ['Work'], reason: spelling);
+      }
+      expect(state.projects.single.folderIds, [id]);
+    });
+
+    test('its link finds a folder before another one with the name', () async {
+      final state = stateWith(
+        host: hostWith(['a']),
+        data: const LibraryData(
+          folders: [
+            Folder(id: 'old', name: 'acme', source: FolderSource.githubList),
+            Folder(
+              id: 'renamed',
+              name: 'Mine',
+              source: FolderSource.githubList,
+              linkedRef: link,
+            ),
+          ],
+        ),
+      );
+      await state.addLinks(link);
+      expect(state.inFolder('old'), isEmpty);
+      expect(state.inFolder('renamed'), hasLength(1));
+    });
+
+    test('a stars page and its user are two groups', () async {
+      final state = stateWith(host: hostWith(['a']));
+      await state.addLinks(link);
+      await state.renameFolder(state.folders.single.id, 'Work');
+      await state.addLinks('https://github.com/acme?tab=stars');
+      expect(state.folders.map((f) => f.name), ['Work', 'acme stars']);
+    });
+
+    test('a renamed folder without its link is connected by adding the link '
+        'inside it', () async {
+      final state = stateWith(
+        host: hostWith(['a', 'b']),
+        data: LibraryData(
+          folders: const [
+            Folder(id: 'old', name: 'acme', source: FolderSource.githubList),
+          ],
+          projects: [
+            fixtureProject('a', folderIds: ['old']),
+          ],
+        ),
+      );
+      await state.renameFolder('old', 'Work');
+      expect(await state.syncFolder('old'), contains('link here'));
+
+      // Another group's link pasted there is not its own.
+      await state.addLinks('https://github.com/other', folderId: 'old');
+      expect(state.folderById('old')?.linkedRef, isNull);
+
+      await state.addLinks(link, folderId: 'old');
+      expect(state.folders, hasLength(2));
+      expect(state.folderById('old')?.linkedRef, link);
+      expect(state.inFolder('old'), hasLength(2));
     });
 
     test('a repo removed from the library is not brought back', () async {
-      final state = make(hostWith(['a', 'b']));
+      final state = stateWith(host: hostWith(['a', 'b']));
       await state.addLinks(link);
       final id = state.folders.single.id;
       await state.remove(state.inFolder(id).last.id);
@@ -791,7 +1647,7 @@ void main() {
 
     test('adding a removed repo back into its folder forgets it was taken '
         'out', () async {
-      final state = make(hostWith(['a', 'b']));
+      final state = stateWith(host: hostWith(['a', 'b']));
       await state.addLinks(link);
       final id = state.folders.single.id;
       await state.remove(state.inFolder(id).last.id);
@@ -803,13 +1659,7 @@ void main() {
 
     test('a group it can not read changes nothing and says why', () async {
       var current = hostWith(['a']);
-      final state = AppState(
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: current},
-          clock: DateTime.now,
-          window: s.window,
-        ),
-      );
+      final state = stateWith(hosts: () => {Host.github: current});
       await state.addLinks(link);
       current = FakeHost({});
       final result = await state.syncFolder(state.folders.single.id);
@@ -818,9 +1668,9 @@ void main() {
     });
 
     test('a folder from before links were kept explains itself', () async {
-      final state = make(
-        hostWith(['a']),
-        initial: const LibraryData(
+      final state = stateWith(
+        host: hostWith(['a']),
+        data: const LibraryData(
           folders: [
             Folder(id: 'old', name: 'acme', source: FolderSource.githubList),
           ],
@@ -863,7 +1713,7 @@ void main() {
       },
       groupName: 'Emu Android',
     );
-    final state = make(host);
+    final state = stateWith(host: host);
     await state.addLinks('https://github.com/stars/acme/lists/emu-android');
     expect(state.folders.single.name, 'Emu Android');
     expect(state.inFolder(state.folders.single.id).single.name, 'fresh');
@@ -965,7 +1815,7 @@ void main() {
 
       test('turning it on moves saved files', () async {
         final root = await Directory.systemTemp.createTemp('ru-move');
-        addTearDown(() => root.delete(recursive: true));
+        addTearDown(() => deleteWhenFree(root));
         final old = p.join(root.path, 'tool');
         final file = File(p.join(old, 'tool.exe'));
         await file.create(recursive: true);
@@ -1022,6 +1872,7 @@ void main() {
         final repointed = <String, String>{};
         var failRepoint = false;
         var running = false;
+        var cannotTell = false;
         final project = named('a', 'tool');
 
         setUp(() async {
@@ -1040,6 +1891,7 @@ void main() {
           repointed.clear();
           failRepoint = false;
           running = false;
+          cannotTell = false;
           state = AppState(
             checkerFor: (_) => throw UnimplementedError(),
             defaultDownloadRoot: root.path,
@@ -1050,6 +1902,7 @@ void main() {
                 final link = environment?['RU_LINK'];
                 if (link == null) {
                   // The running-programs query.
+                  if (cannotTell) throw const ProcessException('ps', []);
                   final exe = p.join(app.path, 'bin', 'tool.exe');
                   return ProcessResult(0, 0, running ? exe : '', '');
                 }
@@ -1079,7 +1932,7 @@ void main() {
           emu = await state.createFolder('emu');
           await state.setInFolder(project.id, emu, true);
         });
-        tearDown(() => root.delete(recursive: true));
+        tearDown(() => deleteWhenFree(root));
 
         test('moves with its backups and shortcuts', () async {
           await state.updateSettings(
@@ -1166,6 +2019,15 @@ void main() {
           expect(app.existsSync(), isTrue);
         });
 
+        test('one that may be running stays', () async {
+          cannotTell = true;
+          await state.updateSettings(
+            state.settings.copyWith(groupByFolder: true),
+          );
+          expect(await state.moveDownloads(), (held: 1, blocked: 0));
+          expect(app.existsSync(), isTrue);
+        });
+
         test('one in a folder the user chose stays', () async {
           await state.setDownloadFolder(project.id, p.join(root.path, 'mine'));
           await state.updateSettings(
@@ -1224,7 +2086,7 @@ void main() {
           ),
         );
       });
-      tearDown(() => root.delete(recursive: true));
+      tearDown(() => deleteWhenFree(root));
 
       test('removing a project keeps a file another one tracks', () async {
         final other = Project(
@@ -1324,11 +2186,11 @@ void main() {
             folder: 'no-such-drive/tool/app',
           ),
         );
-        final state = make(
-          FakeHost({
+        final state = stateWith(
+          host: FakeHost({
             'tool': repoInfo([rel('v2', const Duration(days: 2))]),
           }),
-          initial: LibraryData(projects: [gone]),
+          data: LibraryData(projects: [gone]),
         );
         await state.checkAll();
 
@@ -1366,7 +2228,7 @@ void main() {
       'a finished latest release is recorded and clears the update',
       () async {
         final dir = Directory.systemTemp.createTempSync('app_state_download');
-        addTearDown(() => dir.deleteSync(recursive: true));
+        addTearDown(() => deleteWhenFree(dir));
         final project = named('a', 'app', folder: dir.path);
         final state = withRoot(
           [project],
@@ -1395,7 +2257,7 @@ void main() {
       'an older release is recorded but leaves the update waiting',
       () async {
         final dir = Directory.systemTemp.createTempSync('app_state_download');
-        addTearDown(() => dir.deleteSync(recursive: true));
+        addTearDown(() => deleteWhenFree(dir));
         final project = named('a', 'app', folder: dir.path);
         final state = withRoot(
           [project],
@@ -1468,20 +2330,199 @@ void main() {
     expect(reads, 1);
   });
 
-  test('the setup wizard is due until the library is first saved', () async {
+  test('nothing is saved, and setup stays due, until it ends', () async {
     final dir = Directory.systemTemp.createTempSync('repo_updater_first');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final file = File(p.join(dir.path, 'library.json'));
-    final state = make(FakeHost({}), store: LibraryStore(file));
+    final state = stateWith(store: LibraryStore(file));
     await state.load();
     expect(state.firstRun, isTrue);
 
+    // Closing the window during setup, which keeps the window's place.
+    await state.updateSettings(
+      state.settings.copyWith(windowBounds: [1, 2, 800, 600]),
+    );
+    await state.addLinks('acme/tool');
+    await state.checkAll();
+    await state.flush();
+    expect(file.existsSync(), isFalse);
+
     await state.finishSetup();
     expect(state.firstRun, isFalse);
-    final again = make(FakeHost({}), store: LibraryStore(file));
+    final again = stateWith(store: LibraryStore(file));
     await again.load();
     expect(again.firstRun, isFalse);
+    expect(again.settings.windowBounds, [1, 2, 800, 600]);
   });
+
+  test('a paused download is kept across a restart, and by background '
+      'checks', () async {
+    final dir = Directory.systemTemp.createTempSync('repo_updater_paused');
+    addTearDown(() => deleteWhenFree(dir));
+    final file = File(p.join(dir.path, LibraryStore.fileName));
+    final v1 = rel('v1', const Duration(days: 9));
+    await LibraryStore(file).save(
+      LibraryData(
+        projects: [fixtureProject('tool', release: v1, seen: 'v1')],
+      ),
+    );
+    final sent = <String>[];
+    AppState open({bool background = false, DownloadService? downloads}) =>
+        stateWith(
+          store: LibraryStore(file),
+          defaultDownloadRoot: dir.path,
+          background: background,
+          downloads: downloads,
+          host: FakeHost({
+            'tool': repoInfo([rel('v2', const Duration(days: 2)), v1]),
+          }),
+          notify: (note) async => sent.add(note.title),
+        );
+
+    final body = StreamController<List<int>>();
+    addTearDown(body.close);
+    final state = open(
+      downloads: DownloadService(
+        newClient: () => MockClient.streaming(
+          (_, _) async => http.StreamedResponse(body.stream, 200),
+        ),
+      ),
+    );
+    await state.load();
+    final p1 = state.projects.single;
+    state.download(
+      p1,
+      v1,
+      const Asset(fileName: 'a.zip', sizeBytes: 4, url: 'https://dl/a.zip'),
+    );
+    body.add([1, 2]);
+    await until(() => state.downloads.of(p1.id)!.progress.value > 0);
+    state.downloads.pause(p1.id);
+    body.add([3]);
+    await until(
+      () => state.downloads.of(p1.id)!.status == DownloadStatus.paused,
+    );
+    // No other change follows, as when Android ends the app.
+    await state.flush();
+
+    final check = open(background: true);
+    await check.load();
+    await check.autoCheck();
+    expect(check.lastChecked, fixedNow, reason: 'it saved');
+    expect(sent, ['tool v2 is ready'], reason: 'the paused one is v1');
+
+    final again = open(
+      downloads: DownloadService(
+        newClient: () => MockClient.streaming(
+          (_, _) => Completer<http.StreamedResponse>().future,
+        ),
+      ),
+    );
+    await again.load();
+    expect(again.downloads.of(p1.id)!.status, DownloadStatus.paused);
+    await until(() => again.downloads.of(p1.id)!.progress.value == 0.5);
+
+    // Replaced by the new release, and the app is killed halfway.
+    again.download(
+      again.projects.single,
+      rel('v2', const Duration(days: 2)),
+      const Asset(fileName: 'a.zip', sizeBytes: 4, url: 'https://dl/a.zip'),
+    );
+    await again.flush();
+    expect((await LibraryStore(file).load()).downloads, isEmpty);
+  });
+
+  test('half-finished files stay while saving is held', () async {
+    final dir = Directory.systemTemp.createTempSync('held_orphans');
+    addTearDown(() => deleteWhenFree(dir));
+    final file = File(p.join(dir.path, LibraryStore.fileName));
+    await LibraryStore(
+      file,
+    ).save(LibraryData(projects: [fixtureProject('tool')]));
+    // A paused download this version can't read, and no copy of the library.
+    file.writeAsStringSync(
+      file.readAsStringSync().replaceFirst(
+        '"downloads": []',
+        '"downloads": [{"projectId": "github:acme/tool"}]',
+      ),
+    );
+    final part = File(p.join(dir.path, 'tool', 'a.zip$partSuffix'))
+      ..createSync(recursive: true);
+    final state = stateWith(
+      store: _NoCopyStore(file),
+      defaultDownloadRoot: dir.path,
+    );
+    await state.load();
+    expect(state.projects, hasLength(1));
+    expect(state.savingHeld, isNotNull);
+    await state.clearOrphans();
+    expect(part.existsSync(), isTrue);
+  });
+
+  test('a download paused on an old release makes way for the new', () async {
+    final dir = Directory.systemTemp.createTempSync('repo_updater_old_pause');
+    addTearDown(() => deleteWhenFree(dir));
+    final project = fixtureProject(
+      'tool',
+      state: ProjectState.updateAvailable,
+      seen: 'v1',
+      release: Release(
+        tag: 'v2',
+        publishedAt: fixedNow.subtract(const Duration(days: 9)),
+        assets: const [
+          Asset(
+            fileName: 'tool-x64.zip',
+            sizeBytes: 4,
+            url: 'https://dl/tool-x64.zip',
+          ),
+        ],
+      ),
+    );
+    final part = File(p.join(dir.path, 'tool', 'old.zip.repo-updater.part'))
+      ..createSync(recursive: true);
+    final state = stateWith(
+      defaultDownloadRoot: dir.path,
+      downloads: DownloadService(
+        newClient: () => MockClient.streaming(
+          (_, _) => Completer<http.StreamedResponse>().future,
+        ),
+      ),
+      data: LibraryData(
+        projects: [project],
+        downloads: [
+          PausedDownload(
+            projectId: project.id,
+            tag: 'v1',
+            asset: const Asset(fileName: 'old.zip', sizeBytes: 4),
+            file: p.join(dir.path, 'tool', 'old.zip'),
+          ),
+        ],
+      ),
+    );
+    state.handleNote(NoteAction.download, project.id);
+    expect(state.downloads.of(project.id)!.tag, 'v2');
+    await until(() => !part.existsSync());
+  });
+
+  for (final background in [false, true]) {
+    test('an automatic check leaves setup due '
+        '(background: $background)', () async {
+      final dir = Directory.systemTemp.createTempSync('repo_updater_first');
+      addTearDown(() => deleteWhenFree(dir));
+      final file = File(p.join(dir.path, 'library.json'));
+      final state = stateWith(
+        store: LibraryStore(file),
+        background: background,
+      );
+      await state.load();
+      await state.autoCheck();
+      expect(file.existsSync(), isFalse);
+
+      await state.finishSetup();
+      await state.autoCheck();
+      expect(state.lastChecked, fixedNow);
+    });
+  }
 
   test('the GitHub CLI token signs in, or says why not', () async {
     var cli = <String?>[null];
@@ -1523,7 +2564,7 @@ void main() {
         initial: LibraryData(projects: [project]),
       );
     });
-    tearDown(() => root.delete(recursive: true));
+    tearDown(() => deleteWhenFree(root));
 
     group('its app', () {
       late Directory app;
@@ -1639,23 +2680,17 @@ void main() {
     late LibraryStore store;
     final project = fixtureProject('tool');
 
-    AppState open(LibraryData initial) => AppState(
+    AppState open(LibraryData initial) => stateWith(
+      host: FakeHost({
+        'tool': repoInfo([
+          rel('v3', const Duration(days: 10)),
+          rel('v2', const Duration(days: 40)),
+        ]),
+      }),
       store: store,
-      initial: initial,
+      data: initial,
       defaultDownloadRoot: root.path,
       downloads: DownloadService(),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {
-          Host.github: FakeHost({
-            'tool': repoInfo([
-              rel('v3', const Duration(days: 10)),
-              rel('v2', const Duration(days: 40)),
-            ]),
-          }),
-        },
-        clock: () => fixedNow,
-        window: s.window,
-      ),
     );
 
     setUp(() async {
@@ -1682,7 +2717,7 @@ void main() {
       await state.remove(project.id);
       await store.flush();
     });
-    tearDown(() => root.delete(recursive: true));
+    tearDown(() => deleteWhenFree(root));
 
     test('picks up the app it left behind, after a restart too', () async {
       final state = open(await store.load());
@@ -1714,17 +2749,6 @@ void main() {
       );
       await state.addLinks('github.com/acme/tool');
       expect(state.byId(project.id)!.app, isNull);
-    });
-
-    test('deleting its folder keeps the app too', () async {
-      final state = open(await store.load());
-      final folder = await state.createFolder('games');
-      await state.addLinks('github.com/acme/tool', folderId: folder);
-      expect(state.byId(project.id)!.app?.folder, app.path);
-      await state.deleteFolder(folder);
-      expect(state.byId(project.id), isNull);
-      await state.addLinks('github.com/acme/tool');
-      expect(state.byId(project.id)!.app?.folder, app.path);
     });
 
     test('starts fresh when that app has gone', () async {
@@ -1761,9 +2785,7 @@ void main() {
 
     test('every check round asks again', () async {
       var asked = 0;
-      final state = AppState(
-        checkerFor: (_) =>
-            UpdateChecker(hosts: const {}, clock: () => fixedNow),
+      final state = stateWith(
         fetchSelf: () async {
           asked++;
           return Fetched(repoInfo([release]));
@@ -1789,4 +2811,302 @@ void main() {
       expect(asked, isFalse);
     });
   });
+
+  // Whatever finishes while a job waits on the disk or a tool must survive it.
+  group('changes made while a job waits are kept', () {
+    late Directory root;
+    late Completer<void> gate;
+    late String listing;
+    late List<List<String>> ran;
+
+    setUp(() {
+      root = Directory.systemTemp.createTempSync('ru-waits');
+      gate = Completer<void>();
+      listing = '';
+      ran = [];
+    });
+    tearDown(() => deleteWhenFree(root));
+
+    /// Every tool answers [listing], once [gate] opens. Every download works.
+    AppState make(
+      List<Project> projects, {
+      HostApi? host,
+      LibraryStore? store,
+      Settings settings = const Settings(),
+    }) => stateWith(
+      host: host,
+      store: store,
+      defaultDownloadRoot: root.path,
+      downloads: DownloadService(
+        newClient: () => MockClient((_) async => http.Response('abc', 200)),
+      ),
+      installs: InstallService(
+        os: 'windows',
+        run: (exe, args, {environment}) async {
+          ran.add(args);
+          await gate.future;
+          return ProcessResult(0, 0, listing, '');
+        },
+      ),
+      data: LibraryData(projects: projects, settings: settings),
+    );
+
+    String file(String name) =>
+        (File(p.join(root.path, name))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('abc'))
+            .path;
+
+    InstallRequest request(Project project, String file) => InstallRequest(
+      projectId: project.id,
+      projectName: project.name,
+      file: file,
+      tag: 'v2',
+      folder: root.path,
+      kind: AppKind.portable,
+    );
+
+    test('an install that ends while installed programs are listed', () async {
+      listing =
+          'HKEY_CURRENT_USER\\x\n'
+          '    DisplayName    REG_SZ    Tool\n'
+          '    DisplayVersion    REG_SZ    1.0\n';
+      const old = InstalledApp(
+        kind: AppKind.installer,
+        version: 'v1',
+        systemName: 'Tool',
+        systemVersion: '1.0',
+      );
+      final project = fixtureProject('tool').copyWith(app: old);
+      final state = make([project]);
+
+      final check = state.checkOne(project.id);
+      await until(() => ran.isNotEmpty);
+      state.installs.onInstalled!(
+        request(project, 'tool.msi'),
+        old.copyWith(version: 'v2', systemVersion: '2.0'),
+      );
+      await until(() => state.byId(project.id)!.installedVersion == 'v2');
+      gate.complete();
+      await check;
+
+      final now = state.byId(project.id)!;
+      expect(now.installedVersion, 'v2');
+      expect(now.seenVersion, 'v2');
+    });
+
+    test('an install of a project removed meanwhile is not told', () async {
+      final sent = <String>[];
+      final project = fixtureProject('tool');
+      final state = stateWith(
+        defaultDownloadRoot: root.path,
+        notify: (note) async => sent.add(note.title),
+        installs: InstallService(
+          os: 'windows',
+          run: (exe, args, {environment}) async {
+            ran.add(args);
+            await gate.future;
+            return ProcessResult(0, 1, '', '');
+          },
+        ),
+        data: LibraryData(
+          projects: [
+            project.copyWith(
+              downloadedFile: file('tool.zip'),
+              downloadedTag: 'v2',
+            ),
+          ],
+        ),
+      );
+      state.install(state.projects.single, kind: AppKind.portable);
+      await until(() => ran.isNotEmpty);
+      await state.remove(project.id);
+      gate.complete();
+      await until(
+        () => state.installs.of(project.id)?.status != InstallStatus.running,
+      );
+      state.installs.onInstalled!(
+        request(project, 'tool.zip'),
+        const InstalledApp(kind: AppKind.portable, version: 'v2'),
+      );
+      await pumpEventQueue();
+      expect(sent, isEmpty);
+      expect(state.installs.of(project.id), isNull);
+    });
+
+    test('a switch flipped while saved files are looked for', () async {
+      final project = fixtureProject('tool').copyWith(
+        downloadedFile: p.join(root.path, 'gone.zip'),
+        downloadedTag: 'v1',
+      );
+      final state = make([project]);
+
+      final look = state.checkMissing();
+      await state.setDownloadOnly(project.id, true);
+      await look;
+
+      final now = state.byId(project.id)!;
+      expect(now.downloadOnly, isTrue);
+      expect(now.downloadedFile, isNull);
+    });
+
+    test('a project added while new platforms are saved', () async {
+      final store = _GatedStore(gate.future);
+      final state = make(
+        [fixtureProject('first')],
+        host: FakeHost({'second': repoInfo([])}),
+        store: store,
+      );
+      final change = state.setPlatforms(['android']);
+      final add = state.addLinks('acme/second');
+      await until(() => state.projects.length == 2);
+      final added = state.projects.last;
+      gate.complete();
+      await Future.wait([change, add]);
+      expect(state.settings.platforms, ['android']);
+      expect(state.projects.map((x) => x.name), ['first', 'second']);
+      expect(state.projects.last, same(added));
+    });
+
+    test('new platforms and the files they sort show together', () async {
+      final project = fixtureProject('tool').copyWith(
+        downloadedFile: file('tool.exe'),
+        downloadedTag: 'v1',
+        extraFiles: {'android': ExtraFile(file('tool.apk'), 'v1')},
+      );
+      final state = make(
+        [project],
+        settings: Settings(
+          platforms: const ['windows', 'android'],
+          // A pause has news of its own, which must not come in between.
+          pausedUntil: DateTime(9999),
+        ),
+      );
+      final seen = <String?>[];
+      state.addListener(() => seen.add(state.projects.single.downloadedFile));
+      await state.setPlatforms(['android']);
+      expect(seen, [p.join(root.path, 'tool.apk')]);
+    });
+
+    test('a platform dropped while files move stays dropped', () async {
+      final project = fixtureProject('tool').copyWith(
+        platforms: ['windows', 'android'],
+        downloadedFile: file('old/tool.zip'),
+        downloadedTag: 'v1',
+        extraFiles: {'android': ExtraFile(file('old/tool.apk'), 'v1')},
+      );
+      final state = make([project]);
+
+      final move = state.moveDownloads();
+      await state.setProjectPlatforms(project.id, ['windows']);
+      await move;
+
+      final now = state.byId(project.id)!;
+      expect(now.extraFiles, isEmpty);
+      expect(now.downloadedFile, p.join(root.path, 'tool', 'tool.zip'));
+    });
+
+    test('an update installed while its app is about to move', () async {
+      final app = p.dirname(file('old/app/tool.exe'));
+      final old = InstalledApp(
+        kind: AppKind.portable,
+        version: 'v1',
+        folder: app,
+        executable: p.join(app, 'tool.exe'),
+      );
+      final project = fixtureProject('tool').copyWith(app: old);
+      final state = make([project]);
+
+      final move = state.moveDownloads();
+      await until(() => ran.isNotEmpty);
+      state.installs.onInstalled!(
+        request(project, 'tool.zip'),
+        old.copyWith(version: 'v2'),
+      );
+      await until(() => state.byId(project.id)!.installedVersion == 'v2');
+      gate.complete();
+      expect(await move, (held: 0, blocked: 0));
+
+      final now = state.byId(project.id)!.app!;
+      expect(now.version, 'v2');
+      expect(now.folder, p.join(root.path, 'tool', 'app'));
+      expect(now.executable, p.join(root.path, 'tool', 'app', 'tool.exe'));
+    });
+
+    test(
+      'a newer file than the one an install used is not forgotten',
+      () async {
+        final used = file('tool-v2.zip');
+        final newer = file('tool-v3.zip');
+        final project = fixtureProject(
+          'tool',
+        ).copyWith(downloadedFile: newer, downloadedTag: 'v3');
+        final state = make([
+          project,
+        ], settings: const Settings(deleteAfterInstall: true));
+
+        state.installs.onInstalled!(
+          request(project, used),
+          const InstalledApp(kind: AppKind.portable, version: 'v2'),
+        );
+        await until(() => state.byId(project.id)!.installedVersion == 'v2');
+
+        expect(File(used).existsSync(), isFalse);
+        expect(state.byId(project.id)!.downloadedFile, newer);
+      },
+    );
+
+    test('an update skipped while older notes go out is not told', () async {
+      final project = fixtureProject(
+        'tool',
+        state: ProjectState.updateAvailable,
+        release: rel('v2', const Duration(days: 2)),
+      );
+      final sent = <String>[];
+      final state = stateWith(
+        data: LibraryData(projects: [project]),
+        notify: (note) {
+          sent.add(note.title);
+          return gate.future;
+        },
+      );
+      state.installs.onUnwatchedFailure!(
+        request(project, 'tool.zip'),
+        const InstallFailure('no', 'yes'),
+      );
+      await until(() => sent.isNotEmpty);
+      await state.markSeen(project.id);
+      gate.complete();
+      await pumpEventQueue();
+      expect(sent, ["Couldn't install tool"]);
+    });
+
+    test('a download started from an old look at the project', () async {
+      final shown = fixtureProject(
+        'tool',
+        release: rel('v2', const Duration(days: 2)),
+      );
+      final saved = file('tool-v1.zip');
+      final state = make([
+        shown.copyWith(downloadedFile: saved, downloadedTag: 'v1'),
+      ]);
+      const asset = Asset(fileName: 'a.zip', sizeBytes: 1, url: 'http://dl/a');
+
+      state.download(shown, shown.latestRelease!, asset);
+      expect(state.downloads.of(shown.id)!.previousFile, saved);
+
+      await state.remove(shown.id);
+      state.download(shown, shown.latestRelease!, asset);
+      expect(state.downloads.of(shown.id), isNull);
+    });
+  });
+}
+
+/// Lists one repository of a group that has more than is read.
+class _EndlessGroup extends FakeHost {
+  _EndlessGroup(super.byName);
+
+  @override
+  Future<GroupResult> listGroup(GroupRef group) async =>
+      const GroupResult(links: ['https://github.com/acme/one'], cutShort: true);
 }

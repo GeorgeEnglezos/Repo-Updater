@@ -7,11 +7,20 @@ import '../services/settings.dart';
 import '../theme/ui_tokens.dart';
 import 'menu_button.dart';
 
-/// The height of a button here: 44, less on desktop's denser layout. Scales
-/// with the user's text size so nothing clips.
-double controlHeight(BuildContext context) => MediaQuery.textScalerOf(
-  context,
-).scale(44 + Theme.of(context).visualDensity.baseSizeAdjustment.dy);
+/// The height of a button here: [UiSize.control], less on desktop's denser
+/// layout. Scales with the user's text size so nothing clips. [base] is for a
+/// control of another height.
+double controlHeight(BuildContext context, [double base = UiSize.control]) =>
+    MediaQuery.textScalerOf(
+      context,
+    ).scale(base + Theme.of(context).visualDensity.baseSizeAdjustment.dy);
+
+/// A chip's label, which makes the chip as tall as a button.
+Widget _buttonTall(BuildContext context, Widget label) => SizedBox(
+  // The chip adds its 1 px border above and below.
+  height: controlHeight(context) - 2,
+  child: Center(widthFactor: 1, child: label),
+);
 
 /// An on/off filter as tall as a button, so it lines up with the search field.
 class FilterToggle extends StatelessWidget {
@@ -37,15 +46,28 @@ class FilterToggle extends StatelessWidget {
       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
       // Density is already in controlHeight; a chip would apply it twice.
       visualDensity: VisualDensity.standard,
-      label: SizedBox(
-        // The chip adds its 1 px border above and below.
-        height: controlHeight(context) - 2,
-        child: Center(widthFactor: 1, child: label),
-      ),
+      label: _buttonTall(context, label),
       selected: selected,
       onSelected: onSelected,
     );
   }
+}
+
+/// A filter that is on, with a cross to take it off, as tall as a button.
+class FilterTag extends StatelessWidget {
+  const FilterTag({super.key, required this.label, required this.onRemoved});
+
+  final Widget label;
+  final VoidCallback onRemoved;
+
+  @override
+  Widget build(BuildContext context) => InputChip(
+    padding: EdgeInsets.zero,
+    // As for [FilterToggle].
+    visualDensity: VisualDensity.standard,
+    label: _buttonTall(context, label),
+    onDeleted: onRemoved,
+  );
 }
 
 /// Pick one of a few options, all visible at once.
@@ -142,13 +164,13 @@ class _ChipStripState extends State<ChipStrip> {
   }
 }
 
-/// A square icon button as tall as the others, filled green while [on].
+/// A square icon button as tall as the others, filled while [on].
 ButtonStyle toggleButtonStyle(BuildContext context, {required bool on}) {
   final t = context.ui;
   return IconButton.styleFrom(
-    foregroundColor: on ? t.onAccent : t.foreground,
-    backgroundColor: on ? t.success : t.card,
-    side: BorderSide(color: on ? t.success : t.outline),
+    foregroundColor: t.foreground,
+    backgroundColor: on ? t.selection : t.card,
+    side: BorderSide(color: on ? t.foreground : t.outline),
     // Icon buttons ignore density, so size them like the other buttons.
     minimumSize: Size.square(controlHeight(context)),
     padding: EdgeInsets.zero,
@@ -160,9 +182,18 @@ ButtonStyle toggleButtonStyle(BuildContext context, {required bool on}) {
   );
 }
 
-/// Picks the Library's order. A phone gets the icon alone.
+/// Picks the Library's order, and whether folders split it up. A phone gets
+/// the icon alone.
 class SortMenu extends StatelessWidget {
-  const SortMenu({super.key, required this.state, this.phone = false});
+  const SortMenu({
+    super.key,
+    required this.state,
+    required this.folders,
+    this.phone = false,
+  });
+
+  /// Whether the page has several folders to group by: not inside one.
+  final bool folders;
 
   final AppState state;
   final bool phone;
@@ -178,23 +209,34 @@ class SortMenu extends StatelessWidget {
           RadioMenuButton<LibrarySort>(
             value: sort,
             groupValue: s.sort,
-            onChanged: (v) => state.updateSettings(s.copyWith(sort: v)),
+            onChanged: (v) =>
+                state.updateSettings(state.settings.copyWith(sort: v)),
             child: Text(sort.label),
           ),
+        const Divider(),
+        CheckboxMenuButton(
+          value: s.libraryByFolder,
+          onChanged: folders
+              ? (v) => state.updateSettings(
+                  state.settings.copyWith(libraryByFolder: v),
+                )
+              : null,
+          child: const Text('Group by folder'),
+        ),
       ],
       builder: (context, menu, _) {
         void toggle() => menu.isOpen ? menu.close() : menu.open();
         return phone
             ? IconButton(
                 tooltip: label,
-                icon: const Icon(Icons.sort, size: 20),
+                icon: const Icon(Icons.sort, size: UiSize.icon),
                 style: toggleButtonStyle(context, on: false),
                 onPressed: toggle,
               )
             : SizedBox(
                 height: controlHeight(context),
                 child: OutlinedButton.icon(
-                  icon: const Icon(Icons.sort, size: 18),
+                  icon: const Icon(Icons.sort, size: UiSize.icon),
                   label: Text(label),
                   onPressed: toggle,
                 ),
@@ -220,9 +262,10 @@ class ViewSwitch extends StatelessWidget {
       return IconButton(
         tooltip: label,
         isSelected: on,
-        icon: Icon(icon, size: 20),
+        icon: Icon(icon, size: UiSize.icon),
         style: toggleButtonStyle(context, on: on),
-        onPressed: () => state.updateSettings(s.copyWith(gridView: grid)),
+        onPressed: () =>
+            state.updateSettings(state.settings.copyWith(gridView: grid)),
       );
     }
 

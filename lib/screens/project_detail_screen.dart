@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../services/asset_picker.dart';
 import '../services/device.dart';
 import '../services/format.dart';
 import '../services/hosts.dart';
+import '../services/installer.dart' show isCopyOf;
 import '../services/links.dart';
 import '../services/maturity.dart';
 import '../services/repo_ref.dart';
@@ -19,11 +21,14 @@ import '../theme/ui_tokens.dart';
 import '../widgets/download_frame.dart';
 import '../widgets/file_chooser.dart';
 import '../widgets/folder_field.dart';
-import '../widgets/install_sheet.dart';
+import '../widgets/install_dialog.dart';
 import '../widgets/labeled_frame.dart';
 import '../widgets/platforms.dart';
 import '../widgets/project_actions.dart';
+import '../widgets/project_menu.dart';
+import '../widgets/restore_dialog.dart';
 import '../widgets/setting_rows.dart';
+import '../widgets/segments.dart';
 import '../widgets/status.dart';
 
 part 'project_status_box.dart';
@@ -72,9 +77,9 @@ class ProjectDetailScreen extends StatelessWidget {
   }
 }
 
-/// Project details: a header, the status box, then Latest
-/// release, Releases and Settings tabs. Fills the side panel or a page.
-class ProjectDetails extends StatelessWidget {
+/// Project details: a header, the status box, then README, Latest release,
+/// Releases and Settings tabs. Fills the side panel or a page.
+class ProjectDetails extends StatefulWidget {
   const ProjectDetails({
     super.key,
     required this.state,
@@ -95,20 +100,32 @@ class ProjectDetails extends StatelessWidget {
   final bool showClose;
 
   @override
+  State<ProjectDetails> createState() => _ProjectDetailsState();
+}
+
+class _ProjectDetailsState extends State<ProjectDetails> {
+  /// The open tab, by its label: a window made wider or narrower has other
+  /// tabs, and stays on this one.
+  String _tab = 'Latest release';
+
+  @override
   Widget build(BuildContext context) {
+    final state = widget.state;
+    final onClose = widget.onClose;
+    // Too narrow for a fourth tab: Releases then starts with the latest one.
+    final narrow = context.layout == UiLayout.phone;
     return ListenableBuilder(
       listenable: state,
       builder: (context, _) {
-        final p = state.byId(projectId);
+        final p = state.byId(widget.projectId);
         if (p == null) return const SizedBox.shrink();
-        // A phone shows the latest release at the top of Releases instead.
         final tabs = <(String, Widget Function())>[
           ('README', () => _ReadmeTab(state: state, p: p)),
-          if (!isAndroid)
+          if (!narrow)
             ('Latest release', () => _ReleasePanel(state: state, p: p)),
           (
             'Releases',
-            () => isAndroid
+            () => narrow
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     spacing: UiSpace.lg,
@@ -124,10 +141,12 @@ class ProjectDetails extends StatelessWidget {
             () => _SettingsTab(state: state, p: p, onClose: onClose),
           ),
         ];
+        final open = tabs.indexWhere((tab) => tab.$1 == _tab);
         return DefaultTabController(
+          key: ValueKey(narrow),
           length: tabs.length,
-          // Latest release, or on a phone the Releases tab it tops.
-          initialIndex: 1,
+          // Latest release is at the top of Releases when it has no tab.
+          initialIndex: open < 0 ? 1 : open,
           child: LayoutBuilder(
             builder: (context, box) {
               final gutter = max(
@@ -144,8 +163,8 @@ class ProjectDetails extends StatelessWidget {
                 children: [
                   _Header(
                     p,
-                    showName: showName,
-                    onClose: showClose ? onClose : null,
+                    showName: widget.showName,
+                    onClose: widget.showClose ? onClose : null,
                   ),
                   const SizedBox(height: UiSpace.lg),
                   _StatusBox(state: state, p: p),
@@ -164,7 +183,11 @@ class ProjectDetails extends StatelessWidget {
                       final controller = DefaultTabController.of(context);
                       return ListenableBuilder(
                         listenable: controller,
-                        builder: (context, _) => tabs[controller.index].$2(),
+                        builder: (context, _) {
+                          final (label, body) = tabs[controller.index];
+                          _tab = label;
+                          return body();
+                        },
                       );
                     },
                   ),
@@ -203,15 +226,7 @@ class _Header extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (showName)
-                    Text(
-                      p.name,
-                      style: TextStyle(
-                        fontSize: 22,
-                        height: 1.2,
-                        fontWeight: FontWeight.w700,
-                        color: t.foreground,
-                      ),
-                    ),
+                    Text(p.name, style: t.headline.copyWith(height: 1.2)),
                   Wrap(
                     spacing: UiSpace.md,
                     crossAxisAlignment: WrapCrossAlignment.center,
@@ -240,10 +255,7 @@ class _Header extends StatelessWidget {
           ),
         ],
         TextButton(
-          style: TextButton.styleFrom(
-            padding: EdgeInsets.zero,
-            foregroundColor: t.accent,
-          ),
+          style: t.linkButton,
           onPressed: () => openLink(context, repoUrl(p)),
           child: Text('Open on ${hostLabel(p)}'),
         ),

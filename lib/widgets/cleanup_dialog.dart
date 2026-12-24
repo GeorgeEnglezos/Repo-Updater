@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
 
@@ -5,16 +7,18 @@ import '../services/app_state.dart';
 import '../services/cleanup.dart';
 import '../services/format.dart';
 import '../theme/ui_tokens.dart';
-import 'project_actions.dart' show destructiveStyle;
+import 'status.dart';
 
 /// Lists [AppState.leftovers] grouped by folder and returns the ones picked.
-/// Old downloads start ticked; folders, which may hold an app's saves, never
-/// do. Null when cancelled, empty when there was nothing to clean.
+/// Those that are [pickedAtFirst] start ticked. Null when cancelled, empty when there was nothing to clean.
 Future<List<Leftover>?> pickLeftovers(BuildContext context, AppState state) =>
     showDialog<List<Leftover>>(
       context: context,
       builder: (_) => _CleanupDialog(state),
     );
+
+/// Fixed, so the dialog keeps its size once the scan ends.
+const _listHeight = 420.0;
 
 class _CleanupDialog extends StatefulWidget {
   const _CleanupDialog(this.state);
@@ -27,24 +31,37 @@ class _CleanupDialog extends StatefulWidget {
 
 class _CleanupDialogState extends State<_CleanupDialog> {
   List<Leftover>? _found;
+  bool _failed = false;
   final _picked = <String>{};
 
   @override
   void initState() {
     super.initState();
-    widget.state.leftovers().then((found) {
-      if (!mounted) return;
-      found.sort(
-        (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()),
-      );
-      setState(() {
-        _found = found;
-        _picked.addAll([
-          for (final l in found)
-            if (!l.folder) l.path,
-        ]);
-      });
+    unawaited(_scan());
+  }
+
+  Future<void> _scan() async {
+    final List<Leftover> found;
+    try {
+      found = await widget.state.leftovers();
+    } on Object {
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
+    if (!mounted) return;
+    found.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+    setState(() {
+      _found = found;
+      _picked.addAll([
+        for (final l in found)
+          if (pickedAtFirst(l)) l.path,
+      ]);
     });
+  }
+
+  void _retry() {
+    setState(() => _failed = false);
+    unawaited(_scan());
   }
 
   String get _root => widget.state.rootOf(widget.state.settings.downloadFolder);
@@ -60,6 +77,25 @@ class _CleanupDialogState extends State<_CleanupDialog> {
     final t = context.ui;
     final found = _found;
     final bin = widget.state.installs.binName;
+    if (_failed) {
+      return AlertDialog(
+        title: const Text('Clean up downloads'),
+        // Without the library there is nothing to retry until a restart.
+        content: switch (widget.state.savingHeld) {
+          final held? => Text(held),
+          null => LoadFailed(
+            "Couldn't look through the download folder.",
+            onRetry: _retry,
+          ),
+        },
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      );
+    }
     if (found != null && found.isEmpty) {
       return AlertDialog(
         title: const Text('Nothing to clean up'),
@@ -68,8 +104,9 @@ class _CleanupDialogState extends State<_CleanupDialog> {
         ),
         actions: [
           FilledButton(
+            autofocus: true,
             onPressed: () => Navigator.pop(context, const <Leftover>[]),
-            child: const Text('OK'),
+            child: const Text('Close'),
           ),
         ],
       );
@@ -90,6 +127,7 @@ class _CleanupDialogState extends State<_CleanupDialog> {
           },
           onChanged: (on) => _toggle(ls, on),
           label: name,
+          fullPath: path.dirname(ls.first.path),
           bytes: ls.fold(0, (s, l) => s + l.bytes),
           bold: true,
         ),
@@ -101,6 +139,12 @@ class _CleanupDialogState extends State<_CleanupDialog> {
             label: l.folder
                 ? '${path.basename(l.path)} (folder)'
                 : path.basename(l.path),
+            note: !isHalfFinished(l)
+                ? null
+                : pickedAtFirst(l)
+                ? 'Half-finished file'
+                : 'Half-finished file, possibly from another program',
+            fullPath: l.path,
             bytes: l.bytes,
             indent: true,
           ),
@@ -118,13 +162,13 @@ class _CleanupDialogState extends State<_CleanupDialog> {
           if (found != null)
             Text(
               '${formatSize(total)} found',
-              style: TextStyle(fontSize: 14, color: t.mutedForeground),
+              style: t.body.copyWith(color: t.mutedForeground),
             ),
         ],
       ),
       content: SizedBox(
-        width: 600,
-        height: 420,
+        width: UiSize.dialogWide,
+        height: _listHeight,
         child: found == null
             ? const Center(child: CircularProgressIndicator())
             : Column(
@@ -155,7 +199,7 @@ class _CleanupDialogState extends State<_CleanupDialog> {
           child: const Text('Cancel'),
         ),
         OutlinedButton(
-          style: destructiveStyle(t),
+          style: t.destructiveButton,
           onPressed: picked.isEmpty
               ? null
               : () => Navigator.pop(context, picked),
@@ -173,6 +217,8 @@ class _Row extends StatelessWidget {
     required this.value,
     required this.onChanged,
     required this.label,
+    this.note,
+    required this.fullPath,
     required this.bytes,
     this.bold = false,
     this.indent = false,
@@ -181,6 +227,10 @@ class _Row extends StatelessWidget {
   final bool? value;
   final ValueChanged<bool> onChanged;
   final String label;
+  final String? note;
+
+  /// The label is cut on a narrow line, so the tooltip has all of it.
+  final String fullPath;
   final int bytes;
   final bool bold;
   final bool indent;
@@ -193,11 +243,15 @@ class _Row extends StatelessWidget {
     onChanged: (v) => onChanged(v ?? false),
     controlAffinity: ListTileControlAffinity.leading,
     contentPadding: EdgeInsets.only(left: indent ? UiSpace.xl : 0),
-    title: Text(
-      label,
-      overflow: TextOverflow.ellipsis,
-      style: bold ? const TextStyle(fontWeight: FontWeight.w600) : null,
+    title: Tooltip(
+      message: fullPath,
+      child: Text(
+        label,
+        overflow: TextOverflow.ellipsis,
+        style: bold ? const TextStyle(fontWeight: FontWeight.w600) : null,
+      ),
     ),
+    subtitle: note == null ? null : Text(note!),
     secondary: Text(formatSize(bytes)),
   );
 }

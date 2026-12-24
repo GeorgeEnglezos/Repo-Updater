@@ -8,11 +8,6 @@ import 'maturity.dart';
 
 const noReleasesYet = 'No releases yet';
 
-/// A release still inside its wait: how long is left, or that the next check
-/// will offer it.
-String waitLabel(Duration left, String Function(Duration) format) =>
-    left > Duration.zero ? 'Ready in ${format(left)}' : 'Ready at next check';
-
 /// What a project's status box says and offers. Worked out here, apart from
 /// the widget, so each case can be tested without building one.
 class StatusBox {
@@ -77,8 +72,7 @@ StatusBox statusBox(AppState state, Project p, DateTime now) {
       app != null &&
       early == null &&
       const {ProjectState.installed, ProjectState.upToDate}.contains(p.state);
-  String arrives(Release r) =>
-      formatDuration(maturesIn(r, now: now, window: window));
+  String ready(Release r) => readyIn(maturesIn(r, now: now, window: window));
   final line = switch (release) {
     final r? when updating => [
       ('$installed', false),
@@ -88,7 +82,11 @@ StatusBox statusBox(AppState state, Project p, DateTime now) {
     _ when early != null => [
       ('$installed installed. ', false),
       (early.tag, true),
-      (' arrives in ${arrives(early)}', false),
+      (' ${ready(early)}', false),
+    ],
+    // The question which program it is follows, so this stays short.
+    _ when upToDate && state.asksWhichProgram(p) => [
+      ('Installed $installed', false),
     ],
     _ when upToDate => [('Installed · Up to date · $installed', false)],
     null => [
@@ -112,9 +110,9 @@ StatusBox statusBox(AppState state, Project p, DateTime now) {
       ),
       (r.tag, true),
       if (waiting == r)
-        (', offered in ${arrives(r)}', false)
+        (', ${ready(r)}', false)
       else if (waiting != null)
-        ('. ${waiting.tag} arrives in ${arrives(waiting)}', false),
+        ('. ${waiting.tag} ${ready(waiting)}', false),
     ],
   };
   // Files are offered only for an update or an app this one didn't install.

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -13,17 +14,15 @@ import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/asset_picker.dart';
 import 'package:repo_updater/services/background.dart';
 import 'package:repo_updater/services/build_info.dart';
-import 'package:repo_updater/services/device.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/notifications.dart';
+import 'package:repo_updater/services/repo_ref.dart';
 import 'package:repo_updater/services/settings.dart';
-import 'package:repo_updater/services/update_checker.dart';
 import 'package:repo_updater/theme/app_theme.dart';
 import 'package:repo_updater/theme/ui_tokens.dart';
 import 'package:repo_updater/widgets/accounts.dart';
 import 'package:repo_updater/widgets/app_version.dart';
-import 'package:repo_updater/widgets/check_report.dart' show CheckedLine;
 import 'package:repo_updater/widgets/labeled_frame.dart';
 import 'package:repo_updater/widgets/list_frame.dart';
 import 'package:repo_updater/widgets/project_card.dart';
@@ -32,60 +31,7 @@ import 'package:repo_updater/widgets/status.dart';
 import 'package:tray_manager/tray_manager.dart' show MenuItem;
 
 import 'fixtures.dart';
-import 'widget_test.dart' show card, fullLibrary, pumpApp, stateWith;
-
-// A tap whose handler reads files, followed until [done].
-Future<void> tapReally(
-  WidgetTester tester,
-  Finder target,
-  bool Function() done,
-) async {
-  await tester.runAsync(() => tester.tap(target));
-  await pumpUntil(tester, done);
-  await settle(tester);
-}
-
-// A pushed route is offstage for its first frame; pump twice.
-Future<void> settle(WidgetTester tester) async {
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 600));
-}
-
-// Hidden screens keep their titles in the tree, so tap the sidebar item or,
-// without a sidebar, the nav icon.
-Future<void> tapNav(WidgetTester tester, String label) async {
-  final sidebar = find.byKey(ValueKey('nav-$label'));
-  await tester.tap(
-    sidebar.evaluate().isEmpty ? find.byIcon(_navIcons[label]!) : sidebar,
-  );
-  await settle(tester);
-}
-
-// The test font is wide enough to push things out of the panel's view.
-Future<void> tapVisible(WidgetTester tester, Finder target) async {
-  await tester.ensureVisible(target);
-  await settle(tester);
-  await tester.tap(target);
-  await settle(tester);
-}
-
-Future<void> openSettingsPage(WidgetTester tester, SettingsPage page) async {
-  await tapNav(tester, 'Settings');
-  await tester.tap(find.byKey(ValueKey('settings-${page.name}')));
-  await settle(tester);
-}
-
-// On a phone the table is wider than the screen, so its middle is off screen.
-Future<void> openProject(WidgetTester tester, String name) async {
-  await tester.tapAt(tester.getTopLeft(card(name)) + const Offset(8, 8));
-  await settle(tester);
-}
-
-const _navIcons = {
-  'Library': Icons.grid_view_outlined,
-  'Notifications': Icons.notifications_none,
-  'Settings': Icons.settings_outlined,
-};
+import 'pump.dart';
 
 void main() {
   group('picking a download folder that has a library', () {
@@ -97,22 +43,17 @@ void main() {
       dir = Directory.systemTemp.createTempSync('repo_updater_pick');
       final a = p.join(dir.path, 'a');
       b = p.join(dir.path, 'b');
-      state = AppState(
+      state = stateWith(
         store: LibraryStore(
           File(p.join(a, LibraryStore.fileName)),
           pointer: File(p.join(dir.path, 'library-folder.txt')),
         ),
         defaultDownloadRoot: a,
-        initial: LibraryData(projects: [fixtureProject('mine')]),
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: FakeHost({})},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
+        data: LibraryData(projects: [fixtureProject('mine')]),
       );
       adopted = null;
     });
-    tearDown(() => dir.deleteSync(recursive: true));
+    tearDown(() => deleteWhenFree(dir));
 
     // File reads need real time, which widget tests only give in runAsync.
     Future<void> pick(WidgetTester tester) async {
@@ -123,12 +64,13 @@ void main() {
       );
       await tester.pumpWidget(
         MaterialApp(
+          theme: buildTheme(UiTokens.light, Brightness.light),
           home: Builder(
             builder: (context) => TextButton(
               onPressed: () async => adopted = await changeDownloadLayout(
                 context,
                 state,
-                state.settings.copyWith(downloadFolder: b),
+                (now) => now.copyWith(downloadFolder: b),
               ),
               child: const Text('pick'),
             ),
@@ -149,6 +91,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Yours has 1 project.'), findsOneWidget);
+      expectDialogButtonsMatch(tester);
       await tapReally(
         tester,
         find.text("Use this folder's"),
@@ -158,6 +101,18 @@ void main() {
       expect(state.projects, hasLength(fixtureProjects.length));
     });
 
+    testWidgets('Keep mine keeps a setting changed while it asked', (
+      tester,
+    ) async {
+      await pick(tester);
+      await tester.runAsync(
+        () => state.updateSettings(state.settings.copyWith(darkTheme: true)),
+      );
+      await tapReally(tester, find.text('Keep mine'), () => adopted != null);
+      expect(state.settings.downloadFolder, b);
+      expect(state.settings.darkTheme, isTrue);
+    });
+
     testWidgets('Cancel changes nothing', (tester) async {
       await pick(tester);
       await tapReally(tester, find.text('Cancel'), () => adopted != null);
@@ -165,6 +120,31 @@ void main() {
       expect(state.settings.downloadFolder, '');
       expect(state.projects.map((x) => x.name), ['mine']);
     });
+  });
+
+  testWidgets('a held library says so on every page until it ends', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('repo_updater_held');
+    addTearDown(() => deleteWhenFree(dir));
+    final file = File(p.join(dir.path, LibraryStore.fileName))
+      ..writeAsStringSync('{}');
+    final state = stateWith(
+      store: LibraryStore(HeldFile(file.path), retryWait: Duration.zero),
+    );
+    await tester.runAsync(state.load);
+    await pumpApp(tester, const Size(360, 900), state: state);
+    final held = find.textContaining('Nothing you change is being saved');
+    expect(held, findsOneWidget);
+
+    state.report();
+    await settle(tester);
+    await tester.tap(find.widgetWithText(TextButton, 'Dismiss'));
+    await settle(tester);
+    expect(find.text('Dismiss'), findsNothing);
+    expect(held, findsOneWidget);
+    await tapNav(tester, 'Settings');
+    expect(held.hitTestable(), findsOneWidget);
   });
 
   // Any overflow fails the test: every screen at phone, tablet, a window with
@@ -185,11 +165,14 @@ void main() {
               ),
             ),
           );
-          await tapNav(tester, 'Notifications');
+          await tapNav(tester, 'Updates');
           await tapNav(tester, 'Settings');
           await tapNav(tester, 'Library');
           await openProject(tester, 'pixelforge');
-          await tapVisible(tester, find.widgetWithText(Tab, 'Latest release'));
+          final latest = width < UiLayout.tablet.from
+              ? 'Releases'
+              : 'Latest release';
+          await tapVisible(tester, find.widgetWithText(Tab, latest));
           expect(find.text('Release notes'), findsOneWidget);
           await tapVisible(tester, find.widgetWithText(Tab, 'Settings'));
           expect(find.text('Remove from library'), findsOneWidget);
@@ -301,12 +284,52 @@ void main() {
       });
     }
 
+    testWidgets('an open dialog closes to show the update', (tester) async {
+      final state = await pumpApp(tester, size, state: library());
+      await tester.tap(find.text('New folder'));
+      await settle(tester);
+      expect(find.byType(AlertDialog), findsOneWidget);
+      state.handleNote(NoteAction.open, 'github:acme/pixelforge');
+      await settle(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Showing pixelforge'), findsOneWidget);
+    });
+
+    // Each lands elsewhere: Updates, a project page and a settings page.
+    for (final (action, id) in [
+      (NoteAction.open, 'github:acme/pixelforge'),
+      (NoteAction.open, 'github:acme/tunebox'),
+      (NoteAction.fixSettings, null),
+    ]) {
+      testWidgets('${action.name} on $id leaves the setup wizard open', (
+        tester,
+      ) async {
+        final state = await pumpApp(
+          tester,
+          const Size(600, 900),
+          state: library(),
+        );
+        final shell = tester.element(find.byType(AppShell));
+        unawaited(showSetupWizard(shell, state));
+        await settle(tester);
+        await tester.tap(find.widgetWithText(FilledButton, 'Next'));
+        await settle(tester);
+
+        state.handleNote(action, id);
+        await settle(tester);
+        await settle(tester);
+        // On top, and on the step it was on.
+        expect(find.text('Set up Repo Updater').hitTestable(), findsOneWidget);
+        expect(find.text('Back').hitTestable(), findsOneWidget);
+      });
+    }
+
     // Only Fix picks Accounts: the tray keeps the page last shown.
     testWidgets('the tray opens Settings on the page last shown', (
       tester,
     ) async {
       final state = await pumpApp(tester, size, state: library());
-      await openSettingsPage(tester, SettingsPage.checking);
+      await tapSettingsPage(tester, SettingsPage.checking);
       await tapNav(tester, 'Library');
       DesktopShell(
         state,
@@ -330,7 +353,7 @@ void main() {
     await settle(tester);
 
     expect(find.textContaining('GitLab token expired'), findsOneWidget);
-    await tester.tap(find.widgetWithText(TextButton, 'Fix'));
+    await tester.tap(find.widgetWithText(TextButton, 'Reconnect'));
     await settle(tester);
     expect(find.text('Connect GitLab'), findsOneWidget);
   });
@@ -377,7 +400,7 @@ void main() {
   ) async {
     final state = stateWith();
     await pumpApp(tester, const Size(1280, 4000), state: state);
-    await openSettingsPage(tester, SettingsPage.downloads);
+    await tapSettingsPage(tester, SettingsPage.downloads);
     expect(find.textContaining('its own folder'), findsOneWidget);
 
     await tester.tap(
@@ -394,7 +417,7 @@ void main() {
   ) async {
     final state = stateWith();
     await pumpApp(tester, const Size(1280, 4000), state: state);
-    await openSettingsPage(tester, SettingsPage.downloads);
+    await tapSettingsPage(tester, SettingsPage.downloads);
     SwitchListTile row(String label) =>
         tester.widget(find.widgetWithText(SwitchListTile, label));
 
@@ -426,7 +449,7 @@ void main() {
           await tester.tap(find.byKey(ValueKey('settings-${page.name}')));
           await settle(tester);
           expect(find.byType(SettingsCard), findsWidgets);
-          if (width < settingsPaneFrom) {
+          if (UiLayout.of(width) < UiLayout.tabletWide) {
             await tester.pageBack();
             await settle(tester);
           }
@@ -455,17 +478,16 @@ void main() {
     for (final android in [false, true]) {
       testWidgets('GitHub requests ${android ? 'hides' : 'shows'} on '
           '${android ? 'Android' : 'desktop'}', (tester) async {
-        isAndroid = android;
-        addTearDown(() => isAndroid = Platform.isAndroid);
+        if (android) asAndroid();
         await pumpApp(tester, const Size(1280, 900));
-        await openSettingsPage(tester, SettingsPage.accounts);
+        await tapSettingsPage(tester, SettingsPage.accounts);
         expect(
           find.text('GitHub requests'),
           android ? findsNothing : findsWidgets,
         );
-        await openSettingsPage(
+        await tapSettingsPage(
           tester,
-          android ? SettingsPage.updates : SettingsPage.downloads,
+          android ? SettingsPage.checks : SettingsPage.downloads,
         );
         expect(
           find.text('Platforms to download'),
@@ -478,15 +500,14 @@ void main() {
       });
     }
 
-    testWidgets('Android has four pages; Updates holds checking, maturity and '
-        'the APK row in that order', (tester) async {
-      isAndroid = true;
-      addTearDown(() => isAndroid = Platform.isAndroid);
+    testWidgets('Android has three pages; the middle one holds checking, '
+        'maturity and the APK row in that order', (tester) async {
+      asAndroid();
       await pumpApp(tester, const Size(360, 4000));
       await tapNav(tester, 'Settings');
       expect(settingsPages.map((p) => p.label), [
         'Accounts',
-        'Updates',
+        'Checks and downloads',
         'Notifications',
       ]);
       for (final p in SettingsPage.values) {
@@ -495,7 +516,7 @@ void main() {
           settingsPages.contains(p) ? findsOneWidget : findsNothing,
         );
       }
-      await tester.tap(find.byKey(const ValueKey('settings-updates')));
+      await tester.tap(find.byKey(const ValueKey('settings-checks')));
       await settle(tester);
       final rows = [
         'Check interval',
@@ -543,7 +564,7 @@ void main() {
           data: const LibraryData(settings: Settings(maxDownloads: 9)),
         ),
       );
-      await openSettingsPage(tester, SettingsPage.downloads);
+      await tapSettingsPage(tester, SettingsPage.downloads);
       expect(tester.takeException(), isNull);
       expect(
         tester
@@ -558,7 +579,7 @@ void main() {
   group('Maturity hours', () {
     Future<AppState> open(WidgetTester tester) async {
       final state = await pumpApp(tester, const Size(1280, 900));
-      await openSettingsPage(tester, SettingsPage.maturity);
+      await tapSettingsPage(tester, SettingsPage.maturity);
       return state;
     }
 
@@ -597,9 +618,19 @@ void main() {
   });
 
   group('Notifications settings', () {
+    test('each system gets its own steps, Linux none', () {
+      final steps = {
+        for (final os in [Os.windows, Os.macos, Os.android])
+          enableNotificationsSteps(os),
+      };
+      expect(steps, hasLength(3));
+      expect(steps, isNot(contains(null)));
+      expect(enableNotificationsSteps(Os.linux), isNull);
+    });
+
     Future<AppState> openSettings(WidgetTester tester, AppState state) async {
       await pumpApp(tester, const Size(1280, 4000), state: state);
-      await openSettingsPage(tester, SettingsPage.notifications);
+      await tapSettingsPage(tester, SettingsPage.notifications);
       return state;
     }
 
@@ -607,14 +638,9 @@ void main() {
       tester,
     ) async {
       var allowed = false;
-      final state = AppState(
+      final state = stateWith(
         notificationsAllowed: () async => allowed,
         clock: () => fixedNow,
-        checkerFor: (s) => UpdateChecker(
-          hosts: const {},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
       );
       await state.refreshNotificationStatus();
       await openSettings(tester, state);
@@ -753,7 +779,7 @@ void main() {
     expect(find.byType(ProjectCard), findsWidgets);
     expect(find.byType(ProjectRow), findsNothing);
 
-    await tapNav(tester, 'Notifications');
+    await tapNav(tester, 'Updates');
     expect(find.byType(GridView), findsWidgets);
     await tester.tap(find.byTooltip('List'));
     await settle(tester);
@@ -782,20 +808,24 @@ void main() {
 
     final check = tester.getRect(find.byTooltip(checkTip));
     final add = tester.getRect(find.byTooltip(addTip));
-    expect(find.text('All projects'), findsOneWidget);
+    expect(find.text('All projects'), findsNothing);
     expect(check.right, lessThan(add.left));
     expect(check.center.dy, add.center.dy);
     expect(check.height, add.height);
-    expect(add.bottom, lessThan(tester.getTopLeft(search).dy));
-    // Flush with the row below, whatever room the title leaves.
+    expect(add.top, tester.getTopLeft(search).dy);
+    expect(add.height, tester.getSize(search).height);
+    // Flush with the row below.
     expect(
       add.right,
-      closeTo(tester.getRect(find.byType(CheckedLine)).right, 1),
+      closeTo(
+        tester.getRect(find.widgetWithText(OutlinedButton, 'Select')).right,
+        1,
+      ),
     );
 
     // Updates has no search bar, so the switch stays in its toolbar.
-    await tapNav(tester, 'Notifications');
-    expect(find.text('Notifications'), findsOneWidget);
+    await tapNav(tester, 'Updates');
+    expect(find.text('Updates').hitTestable(), findsOneWidget);
     expect(
       tester.getCenter(find.byTooltip('Grid')).dy,
       tester.getCenter(find.text('Check now')).dy,
@@ -820,8 +850,7 @@ void main() {
       WidgetTester tester, {
       Size size = const Size(390, 800),
     }) async {
-      isAndroid = true;
-      addTearDown(() => isAndroid = Platform.isAndroid);
+      asAndroid();
       final state = stateWith(
         data: LibraryData(
           folders: fixtureFolders,
@@ -842,7 +871,7 @@ void main() {
               n: HostError(
                 HostErrorKind.rateLimited,
                 'rate limit reached',
-                resetAt: DateTime.now().add(const Duration(hours: 1)),
+                resetAt: fixedNow.add(const Duration(hours: 1)),
               ),
           },
         ),
@@ -862,6 +891,7 @@ void main() {
       expect(find.text('3 projects'), findsOneWidget);
       expect(find.text('1 update'), findsOneWidget);
       expect(find.text('3 not checked'), findsOneWidget);
+      expect(find.text('·'), findsNothing, reason: 'loose when a line wraps');
       expect(
         find.textContaining('GitHub limit reached. Resets '),
         findsOneWidget,
@@ -887,6 +917,18 @@ void main() {
       await settle(tester);
       expect(find.byType(PhoneProjectRow), findsOneWidget);
       expect(find.widgetWithText(InputChip, 'Updates'), findsOneWidget);
+      // What is drawn, without the tap room around it.
+      double drawn(Type type) => tester
+          .getSize(
+            find
+                .descendant(
+                  of: find.byType(type),
+                  matching: find.byType(Material),
+                )
+                .first,
+          )
+          .height;
+      expect(drawn(InputChip), drawn(TextButton));
 
       await tester.tap(find.widgetWithText(TextButton, 'Clear'));
       await settle(tester);
@@ -935,8 +977,7 @@ void main() {
     testWidgets('a card offers Download for an update; up to date, none', (
       tester,
     ) async {
-      isAndroid = true;
-      addTearDown(() => isAndroid = Platform.isAndroid);
+      asAndroid();
       const files = {
         'windows': 'app.exe',
         'linux': 'app.AppImage',
@@ -978,8 +1019,7 @@ void main() {
     testWidgets('long tags and five OSes fit a narrow phone at large text', (
       tester,
     ) async {
-      isAndroid = true;
-      addTearDown(() => isAndroid = Platform.isAndroid);
+      asAndroid();
       tester.platformDispatcher.textScaleFactorTestValue = 2;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final state = stateWith(
@@ -1021,9 +1061,9 @@ void main() {
       );
     });
 
-    testWidgets('Sign in opens the accounts page', (tester) async {
+    testWidgets('Connect opens the accounts page', (tester) async {
       await pumpPhone(tester);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Sign in'));
+      await tester.tap(find.widgetWithText(TextButton, 'Connect'));
       await settle(tester);
       expect(find.byType(AccountsSection), findsOneWidget);
     });
@@ -1084,6 +1124,20 @@ void main() {
     expect(tokens().background, UiTokens.oled.background);
   });
 
+  testWidgets('the theme switch keeps a setting changed since it was drawn', (
+    tester,
+  ) async {
+    final state = await pumpApp(tester, const Size(1280, 900));
+    await tapSettingsPage(tester, SettingsPage.checking);
+    final before = state.settings.checkOnStart;
+    await tester.tap(find.text('Check on app start'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(ThemeSwitch, 'Dark'));
+    await settle(tester);
+    expect(state.settings.darkTheme, isTrue);
+    expect(state.settings.checkOnStart, !before);
+  });
+
   testWidgets('Retry appears on a failed check and checks again', (
     tester,
   ) async {
@@ -1125,16 +1179,68 @@ void main() {
     expect(find.text('Retry'), findsNothing);
   });
 
+  testWidgets('an install question that fails leaves the next one asked', (
+    tester,
+  ) async {
+    Project ambiguous(String name) => fixtureProject(
+      name,
+      state: ProjectState.updateAvailable,
+      release: Release(
+        tag: 'v2',
+        publishedAt: fixedNow,
+        assets: const [
+          Asset(fileName: 'a.apk', sizeBytes: 1, url: 'https://x.test/a'),
+          Asset(fileName: 'b.apk', sizeBytes: 1, url: 'https://x.test/b'),
+        ],
+      ),
+      platforms: ['android'],
+    );
+    final state = _CannotRemember(
+      checkerFor: (_) => throw UnimplementedError(),
+      initial: LibraryData(projects: [ambiguous('one'), ambiguous('two')]),
+    );
+    await pumpApp(tester, const Size(1280, 900), state: state);
+    state
+      ..handleNote(NoteAction.download, 'github:acme/one')
+      ..handleNote(NoteAction.download, 'github:acme/two');
+    await settle(tester);
+    expect(find.text('Choose a file for one'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Download').last);
+    await settle(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.text('Choose a file for two'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    state.handleNote(NoteAction.download, 'github:acme/one');
+    await settle(tester);
+    expect(find.text('Choose a file for one'), findsOneWidget);
+  });
+
   testWidgets('system back leaves a folder before leaving the app', (
     tester,
   ) async {
     await pumpApp(tester, const Size(1280, 900));
     await tester.tap(find.byKey(const ValueKey('folder-tools')));
     await tester.pump();
-    expect(find.text('Back to library'), findsOneWidget);
+    expect(find.text('Search in Tools'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pump();
-    expect(find.text('Back to library'), findsNothing);
+    expect(find.text('Search in Tools'), findsNothing);
+  });
+
+  testWidgets('system back on another tab leaves the open folder alone', (
+    tester,
+  ) async {
+    await pumpApp(tester, const Size(1280, 900));
+    await tester.tap(find.byKey(const ValueKey('folder-tools')));
+    await tester.pump();
+    await tapNav(tester, 'Settings');
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.text('GitHub requests').hitTestable(), findsOneWidget);
+    await tapNav(tester, 'Library');
+    expect(find.text('Search in Tools'), findsOneWidget);
   });
 
   testWidgets('removing a project asks first and then really removes it', (
@@ -1157,6 +1263,7 @@ void main() {
     await settle(tester);
     expect(state.byId('github:acme/tunebox'), isNull);
     expect(card('tunebox'), findsNothing);
+    expect(find.byType(ProjectDetails), findsNothing);
   });
 
   testWidgets('marking an update as seen clears it from Updates', (
@@ -1164,8 +1271,8 @@ void main() {
   ) async {
     final state = await pumpApp(tester, const Size(1280, 900));
     expect(state.updatesCount, 1);
-    await tapNav(tester, 'Notifications');
-    await tester.tap(find.text('Skip this release'));
+    await tapNav(tester, 'Updates');
+    await tester.tap(find.byTooltip('Skip this release'));
     await settle(tester);
     expect(state.updatesCount, 0);
   });
@@ -1185,7 +1292,6 @@ void main() {
       ),
     );
     await openProject(tester, 'notes');
-    await tapVisible(tester, find.widgetWithText(Tab, 'Latest release'));
   }
 
   Future<void> openNotes(
@@ -1356,8 +1462,6 @@ void main() {
       findsNothing,
     );
     expect(find.text('Download'), findsOneWidget);
-    expect(find.text('File to download'), findsNothing);
-    expect(find.text('Best match'), findsNothing);
   });
 
   testWidgets('All files labels the best file of each chosen platform only', (
@@ -1400,7 +1504,7 @@ void main() {
       state: ProjectState.maturing,
       installed: 'v1',
     );
-    expect(find.textContaining('arrives in'), findsOneWidget);
+    expect(find.textContaining('v2 ready in'), findsOneWidget);
     expect(find.text('Update now anyway'), findsOneWidget);
   });
 
@@ -1447,6 +1551,74 @@ void main() {
     expect(find.textContaining('Fixed a crash'), findsOneWidget);
     expect(find.textContaining('build badge'), findsOneWidget);
     expect(find.byType(Image), findsNothing);
+  });
+
+  group('Auto-install on the Settings tab', () {
+    CheckTile tile(WidgetTester tester, String label) => tester.widget(
+      find.ancestor(of: find.text(label), matching: find.byType(CheckTile)),
+    );
+    Future<AppState> open(
+      WidgetTester tester,
+      Project project, {
+      Settings settings = const Settings(),
+    }) async {
+      final state = await pumpApp(
+        tester,
+        const Size(1280, 1400),
+        state: stateWith(
+          data: LibraryData(projects: [project], settings: settings),
+        ),
+      );
+      await openProject(tester, 'tunebox');
+      await tapVisible(tester, find.widgetWithText(Tab, 'Settings'));
+      return state;
+    }
+
+    testWidgets('turns on with Auto-download, and off alone', (tester) async {
+      final state = await open(tester, fixtureProject('tunebox'));
+      await tapVisible(tester, find.text('Auto-install'));
+      expect(state.projects.single.autoInstall, isTrue);
+      expect(tile(tester, 'Auto-install').value, isTrue);
+      expect(tile(tester, 'Auto-download').value, isTrue);
+      expect(tile(tester, 'Auto-download').onChanged, isNull);
+      await tapVisible(tester, find.text('Auto-install'));
+      expect(state.projects.single.autoInstall, isFalse);
+      expect(state.projects.single.autoDownload, isTrue);
+    });
+
+    testWidgets('greys out for an app whose installer needs you', (
+      tester,
+    ) async {
+      final loud = fixtureProject('tunebox').copyWith(
+        app: const InstalledApp(
+          kind: AppKind.installer,
+          version: 'v1',
+          type: InstallerType.other,
+        ),
+      );
+      await open(tester, loud);
+      expect(tile(tester, 'Auto-install').onChanged, isNull);
+      expect(find.text('Needs a silent installer.'), findsOneWidget);
+    });
+
+    testWidgets('says when Settings has it off', (tester) async {
+      await open(
+        tester,
+        fixtureProject('tunebox'),
+        settings: const Settings(autoInstall: false),
+      );
+      expect(tile(tester, 'Auto-install').onChanged, isNotNull);
+      expect(find.textContaining('Off in Settings'), findsOneWidget);
+    });
+
+    testWidgets('is left out where the app installs nothing', (tester) async {
+      await open(
+        tester,
+        fixtureProject('tunebox').copyWith(downloadOnly: true),
+      );
+      expect(find.text('Download only'), findsOneWidget);
+      expect(find.text('Auto-install'), findsNothing);
+    });
   });
 
   testWidgets('folder checkboxes add and remove the project', (tester) async {
@@ -1511,11 +1683,8 @@ void main() {
     expect(host.asked, ['tunebox']);
   });
 
-  testWidgets('Android folds Latest release into the top of Releases', (
-    tester,
-  ) async {
-    isAndroid = true;
-    addTearDown(() => isAndroid = Platform.isAndroid);
+  testWidgets('a narrow page folds Latest release into the top of Releases, '
+      'and keeps its tab when it widens', (tester) async {
     final latest = rel('v2', const Duration(days: 2), ['app-arm64.apk']);
     await pumpApp(
       tester,
@@ -1540,6 +1709,12 @@ void main() {
       tester.getTopLeft(find.text('Release notes')).dy,
       lessThan(tester.getTopLeft(find.text('v1')).dy),
     );
+
+    await tapVisible(tester, find.widgetWithText(Tab, 'Settings'));
+    tester.view.physicalSize = const Size(800, 800);
+    await settle(tester);
+    expect(find.widgetWithText(Tab, 'Latest release'), findsOneWidget);
+    expect(find.text('Remove from library'), findsOneWidget);
   });
 
   testWidgets('a failed history load offers Retry', (tester) async {
@@ -1557,6 +1732,25 @@ void main() {
     expect(find.textContaining("Couldn't reach the host"), findsOneWidget);
 
     fail.clear();
+    await tapVisible(tester, find.text('Retry'));
+    expect(find.text('v2'), findsOneWidget);
+  });
+
+  testWidgets('a history load that throws says so, and Retry asks again', (
+    tester,
+  ) async {
+    final host = _BrokenOnce({
+      'tunebox': repoInfo([rel('v2', const Duration(days: 2))]),
+    });
+    await pumpApp(
+      tester,
+      const Size(1280, 900),
+      state: stateWith(data: fullLibrary, host: host),
+    );
+    await openProject(tester, 'tunebox');
+    await tapVisible(tester, find.widgetWithText(Tab, 'Releases'));
+    expect(find.text("Couldn't load the releases."), findsOneWidget);
+
     await tapVisible(tester, find.text('Retry'));
     expect(find.text('v2'), findsOneWidget);
   });
@@ -1656,11 +1850,34 @@ void main() {
     await pumpApp(tester, const Size(1280, 900));
     await tester.tap(find.byKey(const ValueKey('folder-tools')));
     await settle(tester);
-    await tapNav(tester, 'Notifications');
+    await tapNav(tester, 'Updates');
     await tapNav(tester, 'Library');
-    expect(find.text('Back to library'), findsOneWidget);
+    expect(find.text('Search in Tools'), findsOneWidget);
     await tapNav(tester, 'Library');
-    expect(find.text('Back to library'), findsNothing);
+    expect(find.text('Search in Tools'), findsNothing);
+  });
+
+  testWidgets('an empty folder offers to add projects to itself', (
+    tester,
+  ) async {
+    await pumpApp(
+      tester,
+      const Size(1280, 900),
+      state: stateWith(
+        data: LibraryData(
+          folders: fixtureFolders,
+          projects: [fixtureProject('tunebox')],
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('folder-games')));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add repositories'));
+    await settle(tester);
+    expect(
+      find.descendant(of: find.byType(Dialog), matching: find.text('Games')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('narrowing the window clears the highlight of a closed panel', (
@@ -1731,8 +1948,7 @@ void main() {
     testWidgets('the phone folder sheet shows a badge, none at zero', (
       tester,
     ) async {
-      isAndroid = true;
-      addTearDown(() => isAndroid = Platform.isAndroid);
+      asAndroid();
       await pumpApp(tester, const Size(390, 800), state: counted());
       await tester.tap(find.byKey(const ValueKey('library-title')));
       await settle(tester);
@@ -1779,6 +1995,25 @@ void main() {
       );
       await tester.pump();
     }
+
+    testWidgets('a project with no release keeps its row', (tester) async {
+      await pumpApp(
+        tester,
+        const Size(1280, 900),
+        state: stateWith(
+          data: LibraryData(
+            projects: [
+              fixtureProject('ready', state: ProjectState.updateAvailable),
+              fixtureProject('waiting', state: ProjectState.maturing),
+            ],
+          ),
+        ),
+      );
+      await tapNav(tester, 'Updates');
+      expect(tester.takeException(), isNull);
+      expect(card('ready'), findsOneWidget);
+      expect(card('waiting'), findsOneWidget);
+    });
 
     testWidgets('errors with the same message share one card', (tester) async {
       var connects = 0;
@@ -1838,8 +2073,7 @@ void main() {
   testWidgets('a phone offers Install on the project page, not the card', (
     tester,
   ) async {
-    isAndroid = true;
-    addTearDown(() => isAndroid = Platform.isAndroid);
+    asAndroid();
     const files = {
       'windows': 'app.exe',
       'linux': 'app.AppImage',
@@ -1870,18 +2104,116 @@ void main() {
     expect(find.text('Install v0.9.3'), findsOneWidget);
   });
 
-  testWidgets(
-    'Notifications and Settings sit at the sidebar foot, by the version',
-    (tester) async {
-      await pumpApp(tester, const Size(1280, 800));
-      double top(String key) => tester.getTopLeft(find.byKey(ValueKey(key))).dy;
-      expect(top('nav-Library'), lessThan(top('folder-tools')));
-      expect(top('nav-Notifications'), greaterThan(top('folder-games')));
-      expect(top('nav-Settings'), greaterThan(top('nav-Notifications')));
-      expect(
-        tester.getTopLeft(find.textContaining('0.0.1')).dy,
-        greaterThan(top('nav-Settings')),
-      );
-    },
-  );
+  testWidgets('Updates and Settings sit at the sidebar foot, by the version', (
+    tester,
+  ) async {
+    await pumpApp(tester, const Size(1280, 800));
+    double top(String key) => tester.getTopLeft(find.byKey(ValueKey(key))).dy;
+    expect(top('nav-Library'), lessThan(top('folder-tools')));
+    expect(top('nav-Updates'), greaterThan(top('folder-games')));
+    expect(top('nav-Settings'), greaterThan(top('nav-Updates')));
+    expect(
+      tester.getTopLeft(find.textContaining('0.0.1')).dy,
+      greaterThan(top('nav-Settings')),
+    );
+  });
+
+  group('Group by folder', () {
+    Future<AppState> pumpGrouped(WidgetTester tester) async {
+      final state = stateWith(data: fullLibrary);
+      await pumpApp(tester, const Size(1280, 1600), state: state);
+      await tester.tap(find.textContaining('Sort: '));
+      await settle(tester);
+      await tester.tap(find.text('Group by folder'));
+      await settle(tester);
+      return state;
+    }
+
+    testWidgets('splits each group by folder, those in none last', (
+      tester,
+    ) async {
+      final state = await pumpGrouped(tester);
+      expect(state.settings.libraryByFolder, isTrue);
+      double top(Finder f) => tester.getTopLeft(f).dy;
+      final other = top(find.byKey(const ValueKey('group-other')));
+      // One in two folders comes once, under its first.
+      final tools = top(find.text('Tools  2'));
+      expect(find.textContaining('Games  '), findsNothing);
+      expect(find.text('No folder  1'), findsOneWidget);
+      final none = top(find.text('No folder  3'));
+      expect(tools, greaterThan(other));
+      expect(top(card('agentdeck')), greaterThan(tools));
+      expect(none, greaterThan(top(card('emuhub'))));
+      expect(top(card('tunebox')), greaterThan(none));
+    });
+
+    testWidgets('names no folder inside one', (tester) async {
+      await pumpGrouped(tester);
+      await tester.tap(find.byKey(const ValueKey('folder-tools')));
+      await settle(tester);
+      expect(find.text('Tools  2'), findsNothing);
+      await tester.tap(find.textContaining('Sort: '));
+      await settle(tester);
+      final option = find.widgetWithText(CheckboxMenuButton, 'Group by folder');
+      expect(tester.widget<CheckboxMenuButton>(option).onChanged, isNull);
+      expect(card('agentdeck'), findsOneWidget);
+    });
+  });
+
+  testWidgets("a project's page sets its own old releases", (tester) async {
+    final state = await pumpApp(tester, const Size(1280, 900));
+    await openProject(tester, 'tunebox');
+    await tapVisible(tester, find.widgetWithText(Tab, 'Settings'));
+    expect(find.textContaining('App default: Delete.'), findsOneWidget);
+    await tapVisible(tester, find.widgetWithText(ChoiceChip, 'Keep all'));
+    expect(state.byId('github:acme/tunebox')!.oldReleases, OldReleases.keepAll);
+    await tapVisible(tester, find.text('App default'));
+    expect(state.byId('github:acme/tunebox')!.oldReleases, isNull);
+  });
+
+  testWidgets('beside the widest panel, Check and Add stay on their line', (
+    tester,
+  ) async {
+    await loadAppFont();
+    final state = stateWith(data: fullLibrary);
+    await state.updateSettings(state.settings.copyWith(panelWidth: 2000));
+    await pumpApp(tester, const Size(1280, 800), state: state);
+    await openProject(tester, 'tunebox');
+    final check = tester.getRect(
+      find.byTooltip('Check all projects for updates'),
+    );
+    final add = tester.getRect(find.byTooltip('Add repositories'));
+    expect(check.top, add.top);
+    expect(check.height, add.height);
+    expect(check.right, lessThan(add.left));
+  });
+}
+
+/// Breaks on the first question, then answers.
+class _BrokenOnce extends FakeHost {
+  _BrokenOnce(super.byName);
+
+  var _broken = true;
+
+  @override
+  Future<FetchResult> fetch(RepoRef ref, {bool allReleases = false}) async {
+    if (_broken) {
+      _broken = false;
+      throw StateError('boom');
+    }
+    return super.fetch(ref, allReleases: allReleases);
+  }
+}
+
+/// Fails on every answered install question.
+class _CannotRemember extends AppState {
+  _CannotRemember({required super.checkerFor, super.initial});
+
+  @override
+  Future<void> rememberFile(
+    Project p,
+    Release release,
+    Asset asset, {
+    bool? thenInstall,
+  }) => throw StateError('boom');
 }

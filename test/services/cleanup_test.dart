@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:repo_updater/services/cleanup.dart';
 
+import '../fixtures.dart';
+
 void main() {
   late Directory root;
   String at(String rel) => p.joinAll([root.path, ...rel.split('/')]);
@@ -15,14 +17,16 @@ void main() {
   };
 
   setUp(() => root = Directory.systemTemp.createTempSync('ru-clean'));
-  tearDown(() => root.deleteSync(recursive: true));
+  tearDown(() => deleteWhenFree(root));
 
   test('offers untracked files and unused app folders only', () async {
     file('library.json');
     file('library.json.backup-1');
     file('emu/tool/tool-2.zip');
     file('emu/tool/tool-1.zip', 'older');
-    file('emu/tool/tool-3.zip.part');
+    file('emu/tool/tool-3.zip.repo-updater.part');
+    file('emu/tool/video.mp4.part');
+    file('gone/tool-0.zip.repo-updater.part');
     file('emu/tool/app/tool.exe');
     file('emu/tool/repo-updater-backups/v1/tool.exe');
     file('old/app/game.exe', 'game!');
@@ -34,6 +38,7 @@ void main() {
       root.path,
       keep: keys([
         'emu/tool/tool-2.zip',
+        'emu/tool/tool-3.zip.repo-updater.part',
         'emu/tool/app',
         'emu/tool/repo-updater-backups',
       ]),
@@ -43,6 +48,8 @@ void main() {
     final byPath = {for (final l in found) l.path: l};
     expect(byPath.keys.toSet(), {
       at('emu/tool/tool-1.zip'),
+      at('emu/tool/video.mp4.part'),
+      at('gone/tool-0.zip.repo-updater.part'),
       at('old/app'),
       at('old/git-updater-history'),
     });

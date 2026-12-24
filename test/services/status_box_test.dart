@@ -15,6 +15,15 @@ StatusBox boxFor(Project p) => statusBox(
   fixedNow,
 );
 
+const _asking = InstalledApp(
+  kind: AppKind.installer,
+  version: 'v2',
+  candidates: [
+    InstalledProgram(name: 'App'),
+    InstalledProgram(name: 'Runtime'),
+  ],
+);
+
 String text(StatusBox box) => box.line.map((piece) => piece.$1).join();
 
 void main() {
@@ -41,6 +50,12 @@ void main() {
     expect(box.pick, isNull);
   });
 
+  test('an app waiting to be linked is only called installed', () {
+    final p = fixtureProject('app', release: old);
+    final box = boxFor(p.copyWith(app: _asking));
+    expect(text(box), 'Installed v2');
+  });
+
   test('a release still waiting can be installed early', () {
     final fresh = rel('v2', const Duration(hours: 1));
     final box = boxFor(
@@ -53,7 +68,7 @@ void main() {
     );
     expect(box.early, fresh);
     expect(box.install, isNull, reason: 'the early button replaces Install');
-    expect(text(box), startsWith('v1 installed. v2 arrives in '));
+    expect(text(box), startsWith('v1 installed. v2 ready in '));
   });
 
   test('a download-only project is never offered an early install', () {

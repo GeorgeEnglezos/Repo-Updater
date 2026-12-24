@@ -1,21 +1,24 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../services/app_state.dart';
-import '../services/device.dart';
+import '../services/format.dart';
 import '../services/repo_ref.dart';
 import '../theme/ui_tokens.dart';
 import '../widgets/import_progress.dart';
+import '../widgets/link_adder.dart';
 
 /// Add one or many repository links. Each link is
 /// checked against its host before it is added; the dialog then says what
-/// happened to every line. A phone gets a bottom sheet that rides above the
-/// keyboard instead.
+/// happened to every line. A phone's width gets a bottom sheet that rides
+/// above the keyboard instead.
 Future<void> showAddDialog(
   BuildContext context,
   AppState state, {
   String? folderId,
 }) {
-  if (isAndroid) {
+  if (context.layout == UiLayout.phone) {
     return showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -28,54 +31,6 @@ Future<void> showAddDialog(
     context: context,
     builder: (_) => _AddDialog(state: state, folderId: folderId),
   );
-}
-
-/// Asks for a name and creates the folder.
-Future<void> showNewFolderDialog(BuildContext context, AppState state) async {
-  var name = '';
-  bool taken() => state.folders.any(
-    (f) => f.name.toLowerCase() == name.trim().toLowerCase(),
-  );
-  bool usable() => name.trim().isNotEmpty && !taken();
-  final created = await showDialog<String>(
-    context: context,
-    builder: (dialogContext) => StatefulBuilder(
-      builder: (dialogContext, setState) => AlertDialog(
-        title: const Text('New folder'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: UiSpace.xs,
-          children: [
-            const Text('Folder name'),
-            TextField(
-              autofocus: true,
-              decoration: InputDecoration(
-                errorText: taken() ? 'A folder already has this name.' : null,
-              ),
-              onChanged: (v) => setState(() => name = v),
-              onSubmitted: (_) {
-                if (usable()) Navigator.pop(dialogContext, name);
-              },
-            ),
-          ],
-        ),
-        actions: [
-          OutlinedButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: usable()
-                ? () => Navigator.pop(dialogContext, name)
-                : null,
-            child: const Text('Create'),
-          ),
-        ],
-      ),
-    ),
-  );
-  if (created != null) await state.createFolder(created);
 }
 
 class _AddDialog extends StatefulWidget {
@@ -92,35 +47,21 @@ class _AddDialog extends StatefulWidget {
 }
 
 class _AddDialogState extends State<_AddDialog> {
-  final _text = TextEditingController();
+  late final _adder = LinkAdder(widget.state)
+    ..addListener(() => setState(() {}));
   late String? _folderId = widget.folderId;
-  bool _busy = false;
-  bool _stopping = false;
-  (int, int) _progress = (0, 0);
   AddReport? _report;
   final _resultKey = GlobalKey();
 
   @override
   void dispose() {
-    _text.dispose();
+    _adder.dispose();
     super.dispose();
   }
 
   Future<void> _add() async {
-    setState(() {
-      _busy = true;
-      _stopping = false;
-      _progress = (0, 0);
-    });
-    final report = await widget.state.addLinks(
-      _text.text,
-      folderId: _folderId,
-      onProgress: (done, total) {
-        if (mounted) setState(() => _progress = (done, total));
-      },
-      stop: () => _stopping,
-    );
-    if (!mounted) return;
+    final report = await _adder.add(folderId: _folderId);
+    if (report == null || !mounted) return;
     final clean =
         report.duplicates.isEmpty &&
         report.invalid.isEmpty &&
@@ -136,19 +77,11 @@ class _AddDialogState extends State<_AddDialog> {
       ).showSnackBar(SnackBar(content: Text('Added $names')));
       return;
     }
-    setState(() {
-      _busy = false;
-      _report = report;
-      _text.text = [
-        ...report.invalid,
-        ...report.failed.keys,
-        ...report.untried,
-      ].join('\n');
-    });
+    setState(() => _report = report);
     // On a short screen, or with the keyboard up, bring the result into view.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final result = _resultKey.currentContext;
-      if (result != null) Scrollable.ensureVisible(result);
+      if (result != null) unawaited(Scrollable.ensureVisible(result));
     });
   }
 
@@ -156,38 +89,44 @@ class _AddDialogState extends State<_AddDialog> {
   Widget build(BuildContext context) {
     final t = context.ui;
     final report = _report;
+    final folder = widget.state.folderById(_folderId ?? '');
+    final busy = _adder.busy;
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text('Paste links, one per line'),
         const SizedBox(height: UiSpace.xs),
-        TextField(
-          controller: _text,
-          autofocus: true,
-          minLines: 6,
-          maxLines: 8,
-          enabled: !_busy,
-          // Links, not prose: phone keyboards must not reshape them.
-          keyboardType: TextInputType.url,
-          textInputAction: TextInputAction.newline,
-          autocorrect: false,
-          enableSuggestions: false,
-          textCapitalization: TextCapitalization.none,
-          onChanged: (_) => setState(() {}),
-          style: const TextStyle(fontFamily: UiFont.mono, fontSize: 14),
-          decoration: const InputDecoration(
-            hintText:
-                'github.com/owner/repo\ngitlab.com/group/repo\ncodeberg.org/owner/repo',
+        AddOnCtrlEnter(
+          onAdd: _add,
+          child: TextField(
+            controller: _adder.link,
+            autofocus: true,
+            minLines: 6,
+            maxLines: 8,
+            enabled: !busy,
+            // Links, not prose: phone keyboards must not reshape them.
+            keyboardType: TextInputType.url,
+            textInputAction: TextInputAction.newline,
+            autocorrect: false,
+            enableSuggestions: false,
+            textCapitalization: TextCapitalization.none,
+            style: t.mono.copyWith(
+              color: busy ? Theme.of(context).disabledColor : null,
+            ),
+            decoration: const InputDecoration(
+              hintText:
+                  'github.com/owner/repo\ngitlab.com/group/repo\ncodeberg.org/owner/repo',
+            ),
           ),
         ),
-        if (_busy)
+        if (busy)
           Padding(
             padding: const EdgeInsets.only(top: UiSpace.sm),
             child: ImportProgress(
-              done: _progress.$1,
-              total: _progress.$2,
-              onStop: _stopping ? null : () => setState(() => _stopping = true),
+              done: _adder.progress.$1,
+              total: _adder.progress.$2,
+              onStop: _adder.stopping ? null : _adder.stop,
             ),
           ),
         if (report != null)
@@ -199,10 +138,9 @@ class _AddDialogState extends State<_AddDialog> {
               children: [
                 if (report.untried.length case final n when n > 0)
                   Text(
-                    n == 1
-                        ? 'Stopped. 1 link was not tried.'
-                        : 'Stopped. $n links were not tried.',
-                    style: TextStyle(fontSize: 13, color: t.warning),
+                    'Stopped. ${plural(n, 'link was', 'links were')} not '
+                    'tried.',
+                    style: t.caption.copyWith(color: t.warning),
                   ),
                 for (final name in report.added)
                   _ResultRow(
@@ -214,23 +152,25 @@ class _AddDialogState extends State<_AddDialog> {
                 for (final line in report.duplicates)
                   _ResultRow(
                     line,
-                    'Already in library',
+                    LinkAdder.duplicate,
                     Icons.info_outline,
                     t.mutedForeground,
                   ),
                 for (final line in report.invalid)
                   _ResultRow(
                     line,
-                    'Not a repository link',
+                    LinkAdder.invalid,
                     Icons.warning_amber_outlined,
                     t.warning,
                   ),
                 for (final e in report.failed.entries)
                   _ResultRow(e.key, e.value, Icons.error_outline, t.error),
-                if (report.invalid.isNotEmpty || report.failed.isNotEmpty)
+                // Empty when only repositories of a pasted group failed.
+                if (_adder.links.isNotEmpty &&
+                    (report.invalid.isNotEmpty || report.failed.isNotEmpty))
                   Text(
                     'The lines that were not added are left above to fix.',
-                    style: TextStyle(fontSize: 12, color: t.mutedForeground),
+                    style: t.caption,
                   ),
               ],
             ),
@@ -238,44 +178,39 @@ class _AddDialogState extends State<_AddDialog> {
         const SizedBox(height: UiSpace.xs),
         Text(
           'A star list, user, org or group link becomes a folder: github.com/stars/you/lists/tools, github.com/acme',
-          style: TextStyle(fontSize: 13, color: t.mutedForeground),
+          style: t.caption,
         ),
-        if (_folderId != null &&
-            _text.text
-                .split(RegExp(r'[\s,]+'))
-                .any((t) => parseGroupRef(t) != null))
+        if (folder != null &&
+            !widget.state.isUnlinked(folder) &&
+            _adder.links.any((t) => parseGroupRef(t) != null))
           Text(
             'A list, user or group link makes its own folder, not the one '
             'picked below.',
-            style: TextStyle(fontSize: 13, color: t.warning),
+            style: t.caption.copyWith(color: t.warning),
           ),
         const SizedBox(height: UiSpace.md),
         if (widget.state.folders.isNotEmpty) const Text('Folder'),
         if (widget.state.folders.isNotEmpty)
           DropdownButtonFormField<String?>(
             initialValue: _folderId,
-            style: TextStyle(
-              fontFamily: UiFont.sans,
-              fontSize: 14,
-              color: t.foreground,
-            ),
+            style: t.body,
             isExpanded: true,
             items: [
               const DropdownMenuItem(value: null, child: Text('No folder')),
               for (final f in widget.state.folders)
                 DropdownMenuItem(value: f.id, child: Text(f.name)),
             ],
-            onChanged: _busy ? null : (v) => setState(() => _folderId = v),
+            onChanged: busy ? null : (v) => setState(() => _folderId = v),
           ),
       ],
     );
     final actions = [
       OutlinedButton(
-        onPressed: _busy ? null : () => Navigator.pop(context),
+        onPressed: busy ? null : () => Navigator.pop(context),
         child: const Text('Close'),
       ),
       FilledButton(
-        onPressed: _busy || _text.text.trim().isEmpty ? null : _add,
+        onPressed: busy || _adder.links.isEmpty ? null : _add,
         child: const Text('Add'),
       ),
     ];
@@ -285,7 +220,7 @@ class _AddDialogState extends State<_AddDialog> {
         // Many failed lines plus a phone keyboard must scroll, not overflow.
         scrollable: true,
         title: title,
-        content: SizedBox(width: 480, child: body),
+        content: SizedBox(width: UiSize.dialog, child: body),
         actions: actions,
       );
     }
@@ -331,24 +266,21 @@ class _ResultRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
+      padding: const EdgeInsets.symmetric(vertical: UiSpace.xxs),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: UiSpace.xs,
         children: [
           Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Icon(icon, size: 16, color: color),
+            padding: const EdgeInsets.only(top: UiSpace.xxs),
+            child: Icon(icon, size: UiSize.iconSmall, color: color),
           ),
           Expanded(
             child: Wrap(
               spacing: UiSpace.xs,
               children: [
-                Text(
-                  line,
-                  style: const TextStyle(fontFamily: UiFont.mono, fontSize: 13),
-                ),
-                Text(outcome, style: TextStyle(fontSize: 13, color: color)),
+                Text(line, style: context.ui.monoSmall),
+                Text(outcome, style: context.ui.caption.copyWith(color: color)),
               ],
             ),
           ),

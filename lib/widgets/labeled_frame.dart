@@ -19,7 +19,7 @@ class LabeledFrame extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final outline = OutlineInputBorder(
-      borderSide: BorderSide(color: color, width: 1.5),
+      borderSide: BorderSide(color: color, width: UiSize.thickLine),
       borderRadius: BorderRadius.circular(UiRadius.control),
     );
     // The top padding keeps the raised label clear of whatever sits above.

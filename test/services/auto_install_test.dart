@@ -83,17 +83,14 @@ void main() {
     Project project, {
     List<Release>? releases,
     bool background = false,
-  }) => AppState(
+  }) => stateWith(
     background: background,
-    checkerFor: (s) => releases == null
+    hosts: () => releases == null
         ? throw UnimplementedError()
-        : UpdateChecker(
-            hosts: {
-              Host.github: FakeHost({project.name: repoInfo(releases)}),
-            },
-            clock: () => now,
-            window: s.window,
-          ),
+        : {
+            Host.github: FakeHost({project.name: repoInfo(releases)}),
+          },
+    checkClock: () => now,
     downloads: DownloadService(
       newClient: () => MockClient.streaming(
         (_, _) async => http.StreamedResponse(Stream.value([97, 98, 99]), 200),
@@ -104,10 +101,13 @@ void main() {
       run: (exe, args, {environment}) async {
         if (environment?['RU_FILE'] != null) launched.add(environment);
         if (args.contains('-tf')) listed++;
+        if (args.contains('-xf')) {
+          File(p.join(args.last, 'app.exe')).createSync();
+        }
         return ProcessResult(0, 0, exe.endsWith('reg.exe') ? '' : running, '');
       },
     ),
-    initial: LibraryData(projects: [project]),
+    data: LibraryData(projects: [project]),
   );
 
   /// Waits for an install to start and end, so no job outlives its
@@ -195,7 +195,7 @@ void main() {
     });
 
     test(
-      'download then install of such a zip opens no install sheet',
+      'download then install of such a zip opens no install dialog',
       () async {
         final project = _project(dir, auto: false, assets: [zipAsset()]);
         final state = stateFor(project);
@@ -551,8 +551,8 @@ void main() {
     });
 
     test('a side release seen last does not hide the app build', () async {
-      // Lichii as saved: auto-download on, nothing held, and the last check
-      // had picked a newer macOS library release.
+      // Auto-download is on, nothing is held, and the last check picked a
+      // newer release that has no file for this device.
       Asset asset(String name) =>
           Asset(fileName: name, sizeBytes: 3, url: 'https://dl/$name');
       final build = release('build-457', const Duration(days: 3));
@@ -791,6 +791,57 @@ void main() {
       expect(launched, hasLength(1));
     }, skip: windowsOnly);
 
+    test('a download that ends during a pause waits too', () async {
+      const apk = Asset(fileName: 'a.apk', sizeBytes: 3, url: 'https://dl/a');
+      const msi = Asset(fileName: 'a.msi', sizeBytes: 3, url: 'https://dl/b');
+      final project = _project(
+        dir,
+        assets: const [msi, apk],
+      ).copyWith(platforms: ['windows', 'android']);
+      final state = stateFor(project);
+      await state.updateSettings(
+        state.settings.copyWith(pausedUntil: DateTime(9999)),
+      );
+
+      state.download(project, project.latestRelease!, msi);
+      // The other platform's file only follows once the install was decided.
+      await until(() => state.byId(project.id)!.extraFiles.isNotEmpty);
+
+      expect(state.byId(project.id)!.downloadedTag, 'v2');
+      expect(state.installs.of(project.id), isNull);
+      expect(launched, isEmpty);
+    }, skip: windowsOnly);
+
+    test('not knowing whether the app runs holds the install', () async {
+      for (final failure in [
+        const ProcessException('powershell', []),
+        const InstallFailure('powershell stopped answering.', ''),
+        null,
+      ]) {
+        final project = _project(
+          dir,
+          app: InstalledApp(
+            kind: _msi.kind,
+            type: _msi.type,
+            version: _msi.version,
+            folder: dir.path,
+          ),
+          downloaded: file('app.msi'),
+        );
+        final state = stateWith(
+          installs: InstallService(
+            os: 'windows',
+            run: (_, _, {environment}) async =>
+                failure == null ? ProcessResult(0, 1, '', '') : throw failure,
+          ),
+          data: LibraryData(projects: [project]),
+        );
+        await state.runAutomatic();
+        expect(state.installs.of(project.id), isNull);
+        expect(state.readyToInstall(state.byId(project.id)!), isTrue);
+      }
+    }, skip: windowsOnly);
+
     test(
       'the Settings switch holds every install and keeps project choices',
       () async {
@@ -998,6 +1049,168 @@ void main() {
       expect(state.installs.of(project.id), isNull);
       expect(launched, isEmpty);
     }, skip: windowsOnly);
+
+    test('a pause takes back an installer still waiting its turn', () async {
+      final gate = Completer<void>();
+      final projects = [
+        for (final name in ['running', 'queued', 'asked-for'])
+          fixtureProject(
+            name,
+          ).copyWith(downloadedFile: file('$name.msi'), downloadedTag: 'v2'),
+      ];
+      final started = <String>[];
+      final state = stateWith(
+        installs: InstallService(
+          os: 'windows',
+          run: (exe, args, {environment}) async {
+            if (environment?['RU_ARGS'] case final arguments?) {
+              started.add(arguments);
+              await gate.future;
+            }
+            return ProcessResult(0, 0, '', '');
+          },
+        ),
+        data: LibraryData(projects: projects),
+      );
+      for (final project in projects) {
+        state.install(
+          project,
+          kind: AppKind.installer,
+          type: InstallerType.msi,
+          silent: true,
+          watched: project.name == 'asked-for',
+        );
+      }
+      await until(() => started.isNotEmpty);
+      state.pause(CheckPause.always);
+      expect(
+        [for (final x in projects) state.installs.of(x.id) != null],
+        [true, false, true],
+      );
+
+      gate.complete();
+      await until(
+        () =>
+            state.installs.of(projects.last.id)!.status == InstallStatus.unsure,
+      );
+      expect(started, hasLength(2));
+    });
+
+    group('a switch flipped while the installed app is looked for', () {
+      late Completer<void> gate;
+      late AppState state;
+      late Future<void> pass;
+      final id = fixtureProject('app').id;
+
+      /// Holds an auto-install pass where it asks whether the app is running.
+      Future<void> hold({
+        List<Project> others = const [],
+        List<Asset>? assets,
+        List<String>? platforms,
+      }) async {
+        gate = Completer<void>();
+        var asked = false;
+        final project = _project(
+          dir,
+          app: InstalledApp(
+            kind: _msi.kind,
+            type: _msi.type,
+            version: _msi.version,
+            folder: p.join(dir.path, 'installed'),
+          ),
+          downloaded: file('app.msi'),
+          assets: assets,
+        ).copyWith(platforms: platforms);
+        state = stateWith(
+          downloads: DownloadService(
+            newClient: () => MockClient((_) async => http.Response('abc', 200)),
+          ),
+          installs: InstallService(
+            os: 'windows',
+            run: (exe, args, {environment}) async {
+              // Only the first look finds nothing running.
+              final first = !asked;
+              asked = true;
+              await gate.future;
+              final exe = p.join(dir.path, 'installed', 'app.exe');
+              return ProcessResult(0, 0, first ? '' : exe, '');
+            },
+          ),
+          data: LibraryData(projects: [project, ...others]),
+        );
+        pass = state.runAutomatic();
+        await until(() => asked);
+      }
+
+      test('its own auto-install: nothing installs', () async {
+        await hold();
+        final off = state.setAutoInstallFor([id], false);
+        gate.complete();
+        await Future.wait([pass, off]);
+        expect(state.installs.of(id), isNull);
+        expect(state.byId(id)!.installedVersion, 'v1');
+      }, skip: windowsOnly);
+
+      test(
+        'a newer file in the same place is not installed unseen',
+        () async {
+          await hold();
+          const asset = Asset(
+            fileName: 'app.msi',
+            sizeBytes: 3,
+            url: 'https://dl/app.msi',
+          );
+          state.download(state.byId(id)!, rel('v3', Duration.zero), asset);
+          await until(() => state.byId(id)!.downloadedTag == 'v3');
+          expect(state.byId(id)!.downloadedFile, file('app.msi'));
+          gate.complete();
+          await pass;
+          await pumpEventQueue();
+          expect(state.installs.of(id), isNull);
+        },
+        skip: windowsOnly,
+      );
+
+      test('a pause: the other platform\'s file waits too', () async {
+        const assets = [
+          Asset(fileName: 'app.msi', sizeBytes: 3, url: 'https://dl/app.msi'),
+          Asset(fileName: 'a.apk', sizeBytes: 3, url: 'https://dl/a.apk'),
+        ];
+        await hold(assets: assets, platforms: ['windows', 'android']);
+        expect(state.hasMissing(state.byId(id)!), isTrue);
+        state.pause(CheckPause.always);
+        gate.complete();
+        await pass;
+        expect(state.downloads.of(id), isNull);
+        expect(state.installs.of(id), isNull);
+      }, skip: windowsOnly);
+
+      test('auto-download of the next project: nothing downloads', () async {
+        const asset = Asset(
+          fileName: 'b.msi',
+          sizeBytes: 1,
+          url: 'http://dl/b.msi',
+        );
+        final other = fixtureProject(
+          'other',
+          state: ProjectState.updateAvailable,
+          release: Release(
+            tag: 'v2',
+            publishedAt: fixedNow,
+            assets: const [asset],
+          ),
+          auto: true,
+        );
+        await hold(others: [other]);
+        final off = [
+          state.setAutoInstallFor([id], false),
+          state.setAutoDownload(other.id, false),
+        ];
+        gate.complete();
+        await Future.wait([pass, ...off]);
+        expect(state.downloads.of(other.id), isNull);
+      }, skip: windowsOnly);
+    });
   });
 
   group('a file older than the offered release', () {

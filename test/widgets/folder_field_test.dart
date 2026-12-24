@@ -11,7 +11,7 @@ void main() {
     tester,
   ) async {
     final dir = Directory.systemTemp.createTempSync('folder_field');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     String? saved;
     await tester.pumpWidget(
       MaterialApp(

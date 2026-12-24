@@ -1,14 +1,58 @@
 import 'package:flutter/material.dart';
 
-/// Narrower than this is a phone: bottom bar, tighter padding.
-const phoneBelow = 600.0;
+/// The layouts, by the window width each starts [from]. Ask with
+/// `context.layout >= UiLayout.desktop`.
+enum UiLayout {
+  /// Bottom bar, tighter padding.
+  phone(0),
+
+  /// Side rail.
+  tablet(600),
+
+  /// The settings page list sits beside the open page.
+  tabletWide(840),
+
+  /// Sidebar with folders.
+  desktop(1024),
+
+  /// A project opens in a panel beside the list.
+  desktopWide(1200);
+
+  const UiLayout(this.from);
+  final double from;
+
+  static UiLayout of(double width) => values.lastWhere((l) => width >= l.from);
+
+  bool operator >=(UiLayout other) => index >= other.index;
+  bool operator <(UiLayout other) => index < other.index;
+}
+
+/// Where a part of a page rearranges, by the width that part has. The window
+/// itself goes by [UiLayout].
+abstract final class UiBreak {
+  /// A list row narrower than this puts its controls under its text.
+  static const stackRow = 520.0;
+
+  /// A filter row narrower than this shortens Sort to its icon.
+  static const shortSort = 760.0;
+
+  /// One narrower than this shortens Auto-download and Select too.
+  static const shortFilters = 620.0;
+
+  /// A search line narrower than this shortens the buttons after it to icons.
+  static const shortTop = 640.0;
+
+  /// The selection bar shortens its actions to icons when it is narrower than
+  /// this, at normal text size.
+  static const shortActions = 326.0;
+}
 
 // The palette's only hues. These read on black; light has a darker step of
-// each, so coloured text keeps 4.5:1 on white and on its own tint.
-const _coral = Color(0xFFCC5838);
-const _forest = Color(0xFF3B825E);
-const _amber = Color(0xFF9B6C00);
-const _red = Color(0xFFD53856);
+// each. Colored text keeps 4.5:1 on its card, its own tint and a picked row.
+const _coral = Color(0xFFD26C50);
+const _forest = Color(0xFF46996F);
+const _amber = Color(0xFFB77F00);
+const _red = Color(0xFFDD6078);
 const _yellow = Color(0xFFEAB308);
 
 /// How strong a status chip's tint of its own colour is.
@@ -27,19 +71,19 @@ class UiTokens extends ThemeExtension<UiTokens> {
     required this.mutedForeground,
     required this.border,
     required this.outline,
-    this.accent = _coral,
-    this.onAccent = const Color(0xFFFFFFFF),
-    this.success = _forest,
-    this.info = _forest,
-    this.warning = _amber,
-    this.error = _red,
+    required this.accent,
+    required this.onAccent,
+    required this.success,
+    required this.warning,
+    required this.error,
     this.star = _yellow,
   });
 
   final Color background;
   final Color card;
 
-  /// Hover fill, chips, input fill.
+  /// Fill of a box set apart from the page, like the status box or code, and
+  /// the track of a progress bar or a switch that is off.
   final Color muted;
   final Color foreground;
   final Color mutedForeground;
@@ -50,23 +94,24 @@ class UiTokens extends ThemeExtension<UiTokens> {
   /// Borders of controls (3:1 against card).
   final Color outline;
 
-  /// Coral: what you act on, links included.
+  /// Coral: what you act on, like a button, a link or an update waiting.
   final Color accent;
+
+  /// Text and icons on a fill of [accent] or [error].
   final Color onAccent;
 
-  /// Forest green: state, like installed, an update waiting, a platform
-  /// this project downloads.
+  /// Forest green: done, and only that: installed, up to date, added.
   final Color success;
-  final Color info;
   final Color warning;
   final Color error;
 
   /// The star beside a project's star count.
   final Color star;
 
-  /// The tint laid over a picked row, card or label. Neutral, since green
-  /// means state.
-  Color get selection => foreground.withValues(alpha: 0.08);
+  /// The fill of whatever is picked: a row, a page in the list, a filter that
+  /// is on. Text on it stays [foreground]. Neutral, since the hues mean
+  /// something else.
+  Color get selection => foreground.withValues(alpha: 0.14);
 
   /// The tint under the pointer.
   Color get hover => foreground.withValues(alpha: 0.05);
@@ -80,8 +125,8 @@ class UiTokens extends ThemeExtension<UiTokens> {
     border: Color(0xFFE4E4E4),
     outline: Color(0xFF8C8C8C),
     accent: Color(0xFFA1462C),
+    onAccent: Color(0xFFFFFFFF),
     success: Color(0xFF326D4F),
-    info: Color(0xFF326D4F),
     warning: Color(0xFF825B00),
     error: Color(0xFFB22F48),
   );
@@ -94,11 +139,68 @@ class UiTokens extends ThemeExtension<UiTokens> {
     mutedForeground: Color(0xFFA3A3A3),
     border: Color(0xFF333333),
     outline: Color(0xFF6B6B6B),
+    accent: _coral,
+    onAccent: Color(0xFF000000),
+    success: _forest,
+    warning: _amber,
+    error: _red,
   );
 
-  /// A page's or the app's name at the top of its surface.
-  TextStyle get pageTitle =>
-      TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: foreground);
+  /// The red outline of an [OutlinedButton] that removes or stops something.
+  /// The other roles need no style: [FilledButton] is the primary action,
+  /// [OutlinedButton] a secondary one, [TextButton] a link in a page.
+  ButtonStyle get destructiveButton => OutlinedButton.styleFrom(
+    foregroundColor: error,
+    side: BorderSide(color: error),
+  );
+
+  /// A [TextButton] in a column of text, its label level with the lines.
+  ButtonStyle get linkButton => TextButton.styleFrom(padding: EdgeInsets.zero);
+
+  // The text styles, by role. Text with no style of its own is 14, like
+  // [body]. A one-off color or weight is a copyWith on the nearest role.
+
+  /// The one big name a page is about.
+  TextStyle get headline => _sans(22, foreground, FontWeight.w700);
+
+  /// The name at the top of a page, dialog, sheet or group.
+  TextStyle get pageTitle => _sans(18, foreground, FontWeight.w700);
+
+  /// A project's name on its card.
+  TextStyle get cardTitle => _sans(16, foreground, FontWeight.w600);
+
+  /// For theme slots and controls that don't inherit the page's text.
+  TextStyle get body => _sans(14, foreground);
+
+  /// What a setting or control is called.
+  TextStyle get label => _sans(14, foreground, FontWeight.w500);
+
+  /// The small grey line under or beside something.
+  TextStyle get caption => _sans(13, mutedForeground);
+
+  /// The heading over a list or a column.
+  TextStyle get sectionLabel => _sans(13, mutedForeground, FontWeight.w600);
+
+  /// Versions and links. Digits keep one width, so they line up.
+  TextStyle get mono => _mono(14);
+
+  /// File names, counts and percentages.
+  TextStyle get monoSmall => _mono(13);
+
+  static TextStyle _sans(double size, Color color, [FontWeight? weight]) =>
+      TextStyle(
+        fontFamily: UiFont.sans,
+        fontSize: size,
+        fontWeight: weight,
+        color: color,
+      );
+
+  TextStyle _mono(double size) => TextStyle(
+    fontFamily: UiFont.mono,
+    fontSize: size,
+    fontFeatures: const [FontFeature.tabularFigures()],
+    color: foreground,
+  );
 
   @override
   UiTokens copyWith({
@@ -112,7 +214,6 @@ class UiTokens extends ThemeExtension<UiTokens> {
     Color? accent,
     Color? onAccent,
     Color? success,
-    Color? info,
     Color? warning,
     Color? error,
     Color? star,
@@ -128,7 +229,6 @@ class UiTokens extends ThemeExtension<UiTokens> {
       accent: accent ?? this.accent,
       onAccent: onAccent ?? this.onAccent,
       success: success ?? this.success,
-      info: info ?? this.info,
       warning: warning ?? this.warning,
       error: error ?? this.error,
       star: star ?? this.star,
@@ -150,7 +250,6 @@ class UiTokens extends ThemeExtension<UiTokens> {
       accent: mix(accent, other.accent),
       onAccent: mix(onAccent, other.onAccent),
       success: mix(success, other.success),
-      info: mix(info, other.info),
       warning: mix(warning, other.warning),
       error: mix(error, other.error),
       star: mix(star, other.star),
@@ -166,12 +265,40 @@ abstract final class UiRadius {
   static const phoneCard = 10.0;
 }
 
+abstract final class UiSize {
+  /// Buttons, fields and everything else that shares a row with them. Desktop
+  /// draws them denser: see `controlHeight`.
+  static const control = 44.0;
+
+  /// The width of an icon button on desktop, where a pointer hits it easily.
+  static const iconButton = 36.0;
+
+  /// A line that has to stand out, like a focus ring. Others are 1.
+  static const thickLine = 2.0;
+
+  /// An icon in a button, field or menu.
+  static const icon = 18.0;
+
+  /// An icon in a line of text.
+  static const iconSmall = 14.0;
+
+  /// A dialog that holds text or a short form.
+  static const dialog = 480.0;
+
+  /// A dialog that holds a list or settings.
+  static const dialogWide = 560.0;
+
+  /// The widest a project card gets before the grid adds a column.
+  static const card = 300.0;
+}
+
 abstract final class UiFont {
   static const sans = 'FiraSans';
   static const mono = 'FiraCode';
 }
 
 abstract final class UiSpace {
+  static const xxs = 2.0;
   static const xs = 4.0;
   static const sm = 8.0;
   static const md = 12.0;
@@ -182,4 +309,5 @@ abstract final class UiSpace {
 
 extension UiTokensContext on BuildContext {
   UiTokens get ui => Theme.of(this).extension<UiTokens>()!;
+  UiLayout get layout => UiLayout.of(MediaQuery.sizeOf(this).width);
 }

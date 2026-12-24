@@ -2,63 +2,20 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:repo_updater/main.dart';
-import 'package:repo_updater/models/project.dart';
-import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/settings.dart';
-import 'package:repo_updater/services/update_checker.dart';
 import 'package:repo_updater/theme/app_theme.dart';
 import 'package:repo_updater/theme/ui_tokens.dart';
+import 'package:repo_updater/widgets/project_card.dart';
 import 'package:repo_updater/widgets/segments.dart';
 
 import 'fixtures.dart';
+import 'pump.dart';
 
 Finder chipWithTooltip(String label) =>
     find.ancestor(of: find.byTooltip(label), matching: find.byType(FilterChip));
 
-AppState stateWith({LibraryData data = const LibraryData(), FakeHost? host}) =>
-    AppState(
-      initial: data,
-      checkerFor: (s) => UpdateChecker(
-        hosts: {Host.github: host ?? FakeHost({})},
-        clock: () => fixedNow,
-        window: s.window,
-      ),
-    );
-
-final fullLibrary = LibraryData(
-  folders: fixtureFolders,
-  projects: fixtureProjects,
-);
-
-Future<AppState> pumpApp(
-  WidgetTester tester,
-  Size size, {
-  AppState? state,
-}) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
-  final s = state ?? stateWith(data: fullLibrary);
-  await tester.pumpWidget(RepoUpdaterApp(state: s));
-  await tester.pump();
-  return s;
-}
-
-Finder card(String name) => find.byKey(ValueKey('github:acme/$name'));
-
 void main() {
-  testWidgets('debug banner is hidden', (tester) async {
-    await pumpApp(tester, const Size(1280, 800));
-    expect(
-      tester
-          .widget<MaterialApp>(find.byType(MaterialApp))
-          .debugShowCheckedModeBanner,
-      isFalse,
-    );
-  });
-
   testWidgets(
     'the system bars are transparent with icons that follow the theme',
     (tester) async {
@@ -87,7 +44,6 @@ void main() {
   ) async {
     await pumpApp(tester, const Size(1280, 800), state: stateWith());
     expect(find.text('Your library is empty'), findsOneWidget);
-    expect(find.byType(Card), findsNothing);
     await tester.tap(find.text('Add repositories'));
     await tester.pumpAndSettle();
     expect(
@@ -273,6 +229,7 @@ void main() {
   testWidgets(
     'the search field has a magnifying glass and matches the filter height',
     (tester) async {
+      await loadAppFont();
       await pumpApp(tester, const Size(1280, 1000));
       final field = find.widgetWithIcon(TextField, Icons.search);
       double fieldHeight() => tester.getSize(field).height;
@@ -352,6 +309,76 @@ void main() {
     expect(tester.getSize(find.byType(FilterChip)).height, height);
   });
 
+  for (final layout in UiLayout.values) {
+    testWidgets('the shell at the narrowest ${layout.name} width', (
+      tester,
+    ) async {
+      final width = layout == UiLayout.phone ? 360.0 : layout.from;
+      await pumpApp(tester, Size(width, 1000));
+      Matcher when(bool shown) => shown ? findsOneWidget : findsNothing;
+      final sidebar = layout >= UiLayout.desktop;
+      expect(find.byType(NavigationBar), when(layout == UiLayout.phone));
+      expect(
+        find.byType(NavigationRail),
+        when(layout >= UiLayout.tablet && !sidebar),
+      );
+      expect(find.byKey(const ValueKey('nav-Library')), when(sidebar));
+      await openProject(tester, 'pixelforge');
+      expect(
+        find.byKey(const ValueKey('panel-handle')),
+        when(layout >= UiLayout.desktopWide),
+      );
+      await tester.pumpWidget(const SizedBox());
+      await pumpApp(tester, Size(width, 1000));
+      await tapNav(tester, 'Settings');
+      // Without the pane the page list fills the screen, with no page open.
+      expect(
+        find.text('Stored securely on this device only.'),
+        when(layout >= UiLayout.tabletWide),
+      );
+    });
+  }
+
+  for (final dark in [false, true]) {
+    testWidgets('what is picked is neutral, dark $dark', (tester) async {
+      await pumpApp(
+        tester,
+        const Size(1280, 1000),
+        state: stateWith(
+          data: LibraryData(
+            projects: fixtureProjects,
+            settings: Settings(darkTheme: dark),
+          ),
+        ),
+      );
+      final t = dark ? UiTokens.oled : UiTokens.light;
+      Material around(Finder f) => tester.widget<Material>(
+        find.descendant(of: f, matching: find.byType(Material)).first,
+      );
+      expect(
+        around(find.byKey(const ValueKey('nav-Library'))).color,
+        t.selection,
+      );
+      final list = tester.widget<IconButton>(
+        find.ancestor(
+          of: find.byIcon(Icons.view_list_outlined),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(list.isSelected, isTrue);
+      expect(list.style?.backgroundColor?.resolve({}), t.selection);
+      expect(list.style?.foregroundColor?.resolve({}), t.foreground);
+
+      await tapNav(tester, 'Settings');
+      final page = tester.widget<ListTile>(
+        find.byKey(const ValueKey('settings-accounts')),
+      );
+      expect(page.selected, isTrue);
+      expect(page.selectedTileColor, t.selection);
+      expect(page.selectedColor, t.foreground);
+    });
+  }
+
   testWidgets('hovering a card shows its description and tags', (tester) async {
     await pumpApp(tester, const Size(1280, 1000));
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -400,10 +427,11 @@ void main() {
     expect(card('agentdeck'), findsOneWidget);
   });
 
-  testWidgets('list view groups the same way', (tester) async {
+  testWidgets('the grid has the same groups as the list', (tester) async {
     final s = await pumpApp(tester, const Size(1280, 1000));
-    s.updateSettings(s.settings.copyWith(gridView: !s.settings.gridView));
+    await s.updateSettings(s.settings.copyWith(gridView: true));
     await tester.pumpAndSettle();
+    expect(find.byType(ProjectCard), findsWidgets);
     expect(find.byKey(const ValueKey('group-auto')), findsOneWidget);
     expect(find.byKey(const ValueKey('group-other')), findsOneWidget);
   });

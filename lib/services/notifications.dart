@@ -1,6 +1,5 @@
 import '../models/project.dart';
 import 'format.dart';
-import 'settings.dart';
 
 /// A button on a notification, or the tap on its body.
 enum NoteAction {
@@ -9,7 +8,7 @@ enum NoteAction {
   skip('Skip this release'),
   install('Install'),
   openFolder('Open folder'),
-  openUpdates('Open Notifications'),
+  openUpdates('Open Updates'),
   updateInstalled('Update installed'),
   retry('Retry'),
   details('Details'),
@@ -17,6 +16,16 @@ enum NoteAction {
   openSettings('Settings');
 
   const NoteAction(this.label);
+  final String label;
+}
+
+/// Android's notification channels.
+enum NoteChannel {
+  updates('Updates'),
+  downloads('Downloads and installs'),
+  problems('Problems');
+
+  const NoteChannel(this.label);
   final String label;
 }
 
@@ -53,7 +62,7 @@ Note updateNote(
   return Note(
     '${p.name} ${release.tag} is ready',
     [
-      'Out for ${formatAge(now.difference(release.publishedAt))}.',
+      'Out for ${formatDuration(now.difference(release.publishedAt))}.',
       if (current != null) 'You have $current.',
       ?newer,
     ].join(' '),
@@ -101,7 +110,7 @@ Note installedNote(
   required bool update,
 }) => Note(
   update ? '$name updated to $tag' : '$name $tag installed',
-  '',
+  "Open it to see what's new.",
   NoteChannel.downloads,
   const [NoteAction.open],
   projectId: id,

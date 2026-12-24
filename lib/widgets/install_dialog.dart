@@ -1,5 +1,6 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 
 import '../models/project.dart';
@@ -7,7 +8,7 @@ import '../services/app_state.dart';
 import '../services/installer.dart';
 import '../services/links.dart';
 import '../theme/ui_tokens.dart';
-import 'project_actions.dart' show destructiveStyle;
+import 'copy_details.dart';
 import 'segments.dart';
 import 'setting_rows.dart';
 
@@ -21,7 +22,7 @@ const windowNote =
     'Auto-install turns off after this.';
 
 /// Nothing runs until this is confirmed.
-Future<void> showInstallSheet(
+Future<void> showInstallDialog(
   BuildContext context,
   AppState state,
   Project p,
@@ -29,32 +30,32 @@ Future<void> showInstallSheet(
   await showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => InstallSheet(state: state, project: p),
+    builder: (_) => InstallDialog(state: state, project: p),
   );
   // Back and Esc close it without going through its buttons.
   state.installs.leave(p.id);
 }
 
-class InstallSheet extends StatefulWidget {
-  const InstallSheet({super.key, required this.state, required this.project});
+class InstallDialog extends StatefulWidget {
+  const InstallDialog({super.key, required this.state, required this.project});
 
   final AppState state;
   final Project project;
 
   @override
-  State<InstallSheet> createState() => _InstallSheetState();
+  State<InstallDialog> createState() => _InstallDialogState();
 }
 
-class _InstallSheetState extends State<InstallSheet> {
+class _InstallDialogState extends State<InstallDialog> {
   Inspection? _inspection;
   InstallFailure? _unreadable;
   Checksum? _checksum;
   AppKind? _kind;
   String? _executable;
+  bool _putsBack = false;
   late bool _desktop =
       widget.project.app?.desktop ?? widget.state.settings.desktopShortcut;
   bool _silent = false;
-  bool _copied = false;
   bool _folderFailed = false;
 
   Project get _p => widget.project;
@@ -63,7 +64,7 @@ class _InstallSheetState extends State<InstallSheet> {
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
   }
 
   Future<void> _load() async {
@@ -77,17 +78,38 @@ class _InstallSheetState extends State<InstallSheet> {
           : names
                 .where((n) => remembered.replaceAll(r'\', '/').endsWith(n))
                 .firstOrNull;
+      final putsBack = await state.putsBack(_p);
       if (!mounted) return;
       setState(() {
+        _putsBack = putsBack;
         _inspection = inspection;
         _kind = inspection.kind ?? _p.app?.kind;
         _executable = known ?? guessExecutable(names, _p.name);
       });
       final checksum = await state.checksumOf(_p);
       if (mounted) setState(() => _checksum = checksum);
-    } on InstallFailure catch (e) {
-      if (mounted) setState(() => _unreadable = e);
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _unreadable = e is InstallFailure
+            ? e
+            : InstallFailure(
+                "Repo Updater couldn't check this file.",
+                'Try again, or open the download folder and install it by '
+                    'hand.',
+                details: '$e',
+              ),
+      );
     }
+  }
+
+  void _reload() {
+    setState(() {
+      _inspection = null;
+      _checksum = null;
+      _unreadable = null;
+    });
+    unawaited(_load());
   }
 
   bool get _needsWindow =>
@@ -106,8 +128,8 @@ class _InstallSheetState extends State<InstallSheet> {
       _p,
       kind: _kind!,
       type: inspection.type,
-      // A lone program has no list to choose from.
-      executable: inspection.executables.isEmpty && _kind == AppKind.portable
+      // A lone .exe has no list to choose from.
+      executable: inspection.kind == null && _kind == AppKind.portable
           ? path.basename(_file)
           : _executable,
       desktop: _desktop,
@@ -129,7 +151,7 @@ class _InstallSheetState extends State<InstallSheet> {
       return AlertDialog(
         title: Text('$verb ${_p.name}'),
         content: SizedBox(
-          width: 460,
+          width: UiSize.dialog,
           child: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -157,7 +179,7 @@ class _InstallSheetState extends State<InstallSheet> {
       if (_p.autoInstall && (_needsWindow || widget.state.settings.autoInstall))
         Text(
           _needsWindow ? windowNote : onceNote,
-          style: TextStyle(color: t.success),
+          style: TextStyle(color: t.accent),
         ),
       Text(installed == null ? tag : '$installed to $tag'),
       if (widget.state.installs.cpuWarning(_file) case final warning?)
@@ -168,7 +190,7 @@ class _InstallSheetState extends State<InstallSheet> {
           style: TextStyle(color: t.warning),
         ),
       switch (_checksum) {
-        null => Text('Checking the file', style: muted),
+        null => Text('Checking the file...', style: muted),
         Checksum.matches => Text('Checksum verified', style: muted),
         Checksum.unknown => Text(
           'Not verified: the host lists no checksum',
@@ -217,9 +239,14 @@ class _InstallSheetState extends State<InstallSheet> {
     final t = context.ui;
     final names = _inspection!.executables;
     final folder = path.join(widget.state.installFolderFor(_p), appFolder);
+    final tag = _p.downloadedTag;
     return [
       Text(
-        _p.app == null
+        _putsBack
+            ? 'Puts back the copy kept of $tag in $folder, with the saves and '
+                  'settings from when you last used $tag. '
+                  '${_p.installedVersion} is kept with its own.'
+            : _p.app == null
             ? 'Unpacks to $folder'
             : 'Backs up, then updates $folder',
         style: TextStyle(color: t.mutedForeground),
@@ -236,13 +263,7 @@ class _InstallSheetState extends State<InstallSheet> {
                   contentPadding: EdgeInsets.zero,
                   dense: true,
                   value: n,
-                  title: Text(
-                    n,
-                    style: const TextStyle(
-                      fontFamily: UiFont.mono,
-                      fontSize: 13,
-                    ),
-                  ),
+                  title: Text(n, style: t.monoSmall),
                 ),
             ],
           ),
@@ -267,11 +288,16 @@ class _InstallSheetState extends State<InstallSheet> {
       child: const Text('Cancel'),
     ),
     if (_unreadable case final failure?) ...[
-      if (failure.details.isNotEmpty) _copyDetails(failure),
       _openFolder,
+      // Details mean an error got in the way. Without any, the file itself is
+      // the reason, and reading it again changes nothing.
+      if (failure.details.isNotEmpty) ...[
+        CopyDetails(failure),
+        OutlinedButton(onPressed: _reload, child: const Text('Retry')),
+      ],
     ] else if (_checksum == Checksum.differs)
       OutlinedButton(
-        style: destructiveStyle(context.ui),
+        style: context.ui.destructiveButton,
         onPressed: _ready ? _start : null,
         child: Text('$verb anyway'),
       )
@@ -279,27 +305,22 @@ class _InstallSheetState extends State<InstallSheet> {
       FilledButton(onPressed: _ready ? _start : null, child: Text(verb)),
   ];
 
-  Widget _copyDetails(InstallFailure failure) => OutlinedButton(
-    onPressed: () async {
-      await Clipboard.setData(ClipboardData(text: '$failure'));
-      if (mounted) setState(() => _copied = true);
-    },
-    child: Text(_copied ? 'Copied' : 'Copy details'),
-  );
-
   Widget get _openFolder => OutlinedButton(
     onPressed: () async {
       final opened = await openFolder(path.dirname(_file));
       if (mounted) setState(() => _folderFailed = !opened);
     },
-    child: Text(
-      _folderFailed ? "Couldn't open that folder" : 'Open download folder',
-    ),
+    child: const Text('Open download folder'),
   );
 
   List<Widget> _failureLines(BuildContext context, InstallFailure failure) => [
     Text(failure.reason, style: TextStyle(color: context.ui.error)),
     Text(failure.tryThis),
+    if (_folderFailed)
+      Text(
+        "Couldn't open that folder.",
+        style: TextStyle(color: context.ui.error),
+      ),
   ];
 
   List<Widget> _progress(BuildContext context, InstallJob job) =>
@@ -309,7 +330,7 @@ class _InstallSheetState extends State<InstallSheet> {
           LinearProgressIndicator(),
         ],
         InstallStatus.running || InstallStatus.waiting => [
-          Text(job.step.isEmpty ? 'Starting' : job.step),
+          Text('${job.step.isEmpty ? 'Starting' : job.step}...'),
           const LinearProgressIndicator(),
           const Text('You can close this. The install carries on.'),
         ],
@@ -328,28 +349,27 @@ class _InstallSheetState extends State<InstallSheet> {
   List<Widget> _jobActions(InstallJob job) {
     final id = _p.id;
     final installs = widget.state.installs;
-    final close = FilledButton(onPressed: _close, child: const Text('Close'));
     return switch (job.status) {
       InstallStatus.unsure => [
         OutlinedButton(
           onPressed: () => installs.answer(id, installed: false),
-          child: const Text('No'),
+          child: const Text("It didn't install"),
         ),
         FilledButton(
           onPressed: () => installs.answer(id, installed: true),
-          child: const Text('Yes'),
+          child: const Text('It installed'),
         ),
       ],
       InstallStatus.failed => [
-        if (job.failure!.details.isNotEmpty) _copyDetails(job.failure!),
+        if (job.failure!.details.isNotEmpty) CopyDetails(job.failure!),
         _openFolder,
-        OutlinedButton(
+        OutlinedButton(onPressed: _close, child: const Text('Close')),
+        FilledButton(
           onPressed: () => installs.dismiss(id),
-          child: const Text('Try again'),
+          child: const Text('Retry'),
         ),
-        close,
       ],
-      _ => [close],
+      _ => [FilledButton(onPressed: _close, child: const Text('Close'))],
     };
   }
 }

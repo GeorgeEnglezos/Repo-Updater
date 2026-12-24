@@ -37,10 +37,7 @@ class AppVersion extends StatelessWidget {
           ),
           const SizedBox(height: UiSpace.xs),
         ],
-        Text(
-          versionLabel,
-          style: TextStyle(fontSize: 12, color: context.ui.mutedForeground),
-        ),
+        Text(versionLabel, style: context.ui.caption),
       ],
     );
   }

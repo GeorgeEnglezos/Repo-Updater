@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
@@ -68,7 +70,7 @@ class _FolderFieldState extends State<FolderField> {
         Expanded(
           child: Focus(
             onFocusChange: (focused) {
-              if (!focused) _commit();
+              if (!focused) unawaited(_commit());
             },
             child: TextField(
               controller: _controller,

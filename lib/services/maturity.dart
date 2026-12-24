@@ -2,16 +2,13 @@ import '../models/project.dart';
 
 /// The outcome of applying the maturity window to a project's releases.
 class MaturityResult {
-  const MaturityResult({this.offer, this.waiting, this.waitLeft});
+  const MaturityResult({this.offer, this.waiting});
 
   /// Newest release that may notify and download now.
   final Release? offer;
 
   /// A newer release still inside the window, if any.
   final Release? waiting;
-
-  /// Time until [waiting] matures.
-  final Duration? waitLeft;
 }
 
 /// Applies the maturity window. The clock starts at the publish time, so a release
@@ -36,15 +33,9 @@ MaturityResult evaluateMaturity(
 
   bool mature(Release r) => now.difference(r.publishedAt) >= window;
   final newest = candidates.first;
-  final waiting = mature(newest) ? null : newest;
-  final waitLeft = waiting == null
-      ? null
-      : maturesIn(waiting, now: now, window: window);
-
   return MaturityResult(
     offer: candidates.where(mature).firstOrNull,
-    waiting: waiting,
-    waitLeft: waitLeft,
+    waiting: mature(newest) ? null : newest,
   );
 }
 

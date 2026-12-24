@@ -12,9 +12,8 @@ const _defined = String.fromEnvironment('BUILD');
 
 /// When this copy of the app was built, or null if that can't be told.
 /// Without a defined BUILD (a plain `flutter run`) it uses the time the Dart
-/// code was last compiled, so every run shows a fresh number.
-// The fallback only finds the compiled code on Windows and Linux;
-// macOS and Android debug runs show no build number.
+/// code was last compiled, so every run shows a fresh number. That code is
+/// only found on Windows and Linux: macOS and Android show none.
 final String? buildNumber = _defined.isNotEmpty ? _defined : _compiledAt();
 
 String? _compiledAt() {

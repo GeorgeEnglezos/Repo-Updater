@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -9,18 +10,15 @@ import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/screens/project_detail_screen.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/asset_picker.dart';
-import 'package:repo_updater/services/device.dart';
+import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/settings.dart';
 import 'package:repo_updater/services/sideload.dart';
-import 'package:repo_updater/theme/app_theme.dart';
-import 'package:repo_updater/theme/ui_tokens.dart';
 import 'package:repo_updater/widgets/project_actions.dart';
 import 'package:repo_updater/widgets/project_menu.dart';
 
 import '../fixtures.dart';
-import '../screens_test.dart' show settle, tapNav;
-import '../widget_test.dart' show card, fullLibrary, pumpApp, stateWith;
+import '../pump.dart';
 
 const _desktop = Size(1280, 900);
 const _id = 'github:acme/tunebox';
@@ -135,8 +133,8 @@ void main() {
     }
   });
 
-  // The menu's focus sits inside the row, and Flutter never told the row when
-  // that focus left with the menu, so the row kept its focus tint for good.
+  // The menu's focus sits inside the row, and Flutter does not tell the row when
+  // that focus leaves with the menu.
   for (final close in ['Escape', 'a click outside']) {
     testWidgets('a right-click menu closed by $close leaves no focus tint', (
       tester,
@@ -203,7 +201,7 @@ void main() {
     await tester.tapAt(const Offset(1, 1));
     await settle(tester);
 
-    await tapNav(tester, 'Notifications');
+    await tapNav(tester, 'Updates');
     final ready = state.projects.firstWhere(
       (p) => p.state == ProjectState.updateAvailable,
     );
@@ -224,7 +222,7 @@ void main() {
     expect(state.byId(_id)!.autoDownload, !auto);
   });
 
-  testWidgets('Move to folder adds and removes the project', (tester) async {
+  testWidgets('Folders adds and removes the project', (tester) async {
     final state = await pumpLibrary(tester);
     await rightClick(tester, 'tunebox');
     await choose(tester, 'Folders');
@@ -271,7 +269,7 @@ void main() {
         data: LibraryData(folders: fixtureFolders, projects: ready),
       ),
     );
-    await tapNav(tester, 'Notifications');
+    await tapNav(tester, 'Updates');
     await tester.tap(
       find.text(ready.first.name).hitTestable(),
       buttons: kSecondaryButton,
@@ -329,17 +327,9 @@ void main() {
     );
     final state = stateWith(data: LibraryData(projects: [p]));
     final answers = <RemoveChoice?>[];
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildTheme(UiTokens.light, Brightness.light),
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () async =>
-                answers.add(await confirmRemove(context, state, [p])),
-            child: const Text('open'),
-          ),
-        ),
-      ),
+    await pumpOpener(
+      tester,
+      (context) async => answers.add(await confirmRemove(context, state, [p])),
     );
     Future<void> answer(String button, {bool tick = false}) async {
       await tester.tap(find.text('open'));
@@ -377,26 +367,96 @@ void main() {
       ),
     );
     RemoveChoice? answer;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildTheme(UiTokens.light, Brightness.light),
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () async =>
-                answer = await confirmRemove(context, state, [app]),
-            child: const Text('open'),
-          ),
-        ),
-      ),
+    await openWith(
+      tester,
+      (context) async => answer = await confirmRemove(context, state, [app]),
     );
-    await tester.tap(find.text('open'));
-    await tester.pumpAndSettle();
     expect(find.textContaining('unless you delete them'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('remove-app')));
     await tester.pump();
     await tester.tap(find.widgetWithText(OutlinedButton, 'Remove'));
     await tester.pumpAndSettle();
     expect(answer, (files: false, app: true));
+  });
+
+  group('Remove during an install', () {
+    /// A library whose [names] are being installed, by a program that never
+    /// ends.
+    Future<AppState> installing(WidgetTester tester, List<String> names) async {
+      final state = stateWith(
+        data: LibraryData(
+          projects: [
+            for (final n in ['one', 'two', 'three'])
+              fixtureProject(n, downloaded: 'v1'),
+          ],
+        ),
+        installs: InstallService(
+          os: 'windows',
+          run: (exe, args, {environment}) => Completer<ProcessResult>().future,
+        ),
+      );
+      // Its time limit is a real timer, which the test clock would wait for.
+      await tester.runAsync(() async {
+        for (final n in names) {
+          state.installs.start(
+            InstallRequest(
+              projectId: 'github:acme/$n',
+              projectName: n,
+              tag: 'v1',
+              file: 'C:/dl/app-v1.msi',
+              folder: 'C:/dl',
+              kind: AppKind.installer,
+              type: InstallerType.msi,
+            ),
+          );
+        }
+      });
+      return state;
+    }
+
+    final files = find.byKey(const ValueKey('remove-files'));
+    Future<void> ask(WidgetTester tester, AppState state, int count) =>
+        openWith(
+          tester,
+          (context) => confirmRemove(
+            context,
+            state,
+            state.projects.take(count).toList(),
+          ),
+        );
+
+    testWidgets('one says its install goes on, and offers no deleting', (
+      tester,
+    ) async {
+      await ask(tester, await installing(tester, ['one']), 1);
+      expect(
+        find.text(
+          'It is still being installed. That goes on, and its files and app '
+          'stay.',
+        ),
+        findsOneWidget,
+      );
+      expect(files, findsNothing);
+    });
+
+    testWidgets('several say how many, and offer it for the rest', (
+      tester,
+    ) async {
+      await ask(tester, await installing(tester, ['one', 'two']), 3);
+      expect(
+        find.text(
+          '2 of them are still being installed. That goes on, and their '
+          'files and apps stay.',
+        ),
+        findsOneWidget,
+      );
+      expect(files, findsOneWidget);
+    });
+
+    testWidgets('with none there is no word of it', (tester) async {
+      await ask(tester, await installing(tester, []), 3);
+      expect(find.textContaining('being installed'), findsNothing);
+    });
   });
 
   testWidgets('Unticking a platform with a saved file asks first', (
@@ -407,23 +467,12 @@ void main() {
       extraFiles: {'android': const ExtraFile('dl/tool.apk', 'v1')},
     );
     final state = stateWith(data: LibraryData(projects: [tool]));
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildTheme(UiTokens.light, Brightness.light),
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => TextButton(
-              onPressed: () => setPlatformsOf(context, state, {
-                state.byId(tool.id)!: ['windows'],
-              }),
-              child: const Text('open'),
-            ),
-          ),
-        ),
-      ),
+    await openWith(
+      tester,
+      (context) => setPlatformsOf(context, state, {
+        state.byId(tool.id)!: ['windows'],
+      }),
     );
-    await tester.tap(find.text('open'));
-    await tester.pumpAndSettle();
     expect(find.text('Stop downloading Android files?'), findsOneWidget);
     expect(find.text('Also delete the saved file'), findsOneWidget);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
@@ -487,17 +536,17 @@ void main() {
       expect(find.text('3 selected'), findsOneWidget);
     });
 
-    testWidgets('Esc, Clear and Select all', (tester) async {
+    testWidgets('Esc, the cross and Select all', (tester) async {
       final state = await pickTwo(tester);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await settle(tester);
       expect(find.textContaining('selected'), findsNothing);
 
       await pickTwo(tester);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Select all'));
+      await tester.tap(find.widgetWithText(TextButton, 'Select all'));
       await settle(tester);
       expect(find.text('${state.projects.length} selected'), findsOneWidget);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Clear'));
+      await tester.tap(find.byTooltip('Stop selecting'));
       await settle(tester);
       expect(find.textContaining('selected'), findsNothing);
     });
@@ -554,7 +603,12 @@ void main() {
       await rightClick(tester, 'agentdeck');
       await choose(tester, 'Remove');
       expect(find.text('Remove 2 projects?'), findsOneWidget);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Remove'));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(OutlinedButton, 'Remove'),
+        ),
+      );
       await settle(tester);
       expect(state.byId('github:acme/tunebox'), isNull);
       expect(state.byId('github:acme/agentdeck'), isNull);
@@ -642,11 +696,22 @@ void main() {
   testWidgets('Platforms on one project adds an OS and keeps the rest', (
     tester,
   ) async {
-    final state = await pumpLibrary(tester);
-    await state.setProjectPlatforms(_id, ['windows']);
+    final state = stateWith(
+      data: LibraryData(
+        projects: [
+          fixtureProject(
+            'tunebox',
+            platforms: ['windows'],
+            release: rel('v1', const Duration(days: 2), ['a.exe', 'a.apk']),
+          ),
+        ],
+      ),
+    );
+    await pumpApp(tester, _desktop, state: state);
     await rightClick(tester, 'tunebox');
 
     await choose(tester, 'Platforms');
+    expect(menuItem('Linux'), findsNothing);
     await choose(tester, 'Android');
 
     expect(state.byId(_id)!.platforms, ['windows', 'android']);
@@ -733,9 +798,70 @@ void main() {
     );
   });
 
+  testWidgets('the phone sheet offers what the desktop menu does, less the '
+      'desktop-only actions', (tester) async {
+    await pumpLibrary(tester);
+    await rightClick(tester, 'tunebox');
+    final desktop = [
+      for (final label in [
+        'Check now',
+        'Auto-download',
+        'Folders',
+        'Open on GitHub',
+        'Copy link',
+        'Remove',
+      ])
+        if (menuItem(label).evaluate().isNotEmpty) label,
+    ];
+    await tester.tapAt(const Offset(1, 1));
+    await settle(tester);
+
+    asAndroid();
+    await pumpApp(
+      tester,
+      const Size(412, 900),
+      state: stateWith(data: fullLibrary),
+    );
+    await tester.longPress(card('tunebox'));
+    await settle(tester);
+    final rows = tester.widgetList<ListTile>(
+      find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(ListTile),
+      ),
+    );
+    expect([for (final r in rows) (r.title! as Text).data], desktop);
+  });
+
+  // The switch moves the project to another group, so its row is rebuilt
+  // elsewhere while the sheet stays open.
+  testWidgets('the phone sheet outlives the row it was opened from', (
+    tester,
+  ) async {
+    asAndroid();
+    final state = await pumpApp(
+      tester,
+      const Size(412, 900),
+      state: stateWith(data: fullLibrary),
+    );
+    await tester.longPress(card('tunebox'));
+    await settle(tester);
+    final auto = state.byId(_id)!.autoDownload;
+    for (final want in [!auto, auto, !auto]) {
+      await tester.tap(find.widgetWithText(SwitchListTile, 'Auto-download'));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(state.byId(_id)!.autoDownload, want);
+    }
+    await tester.tap(find.widgetWithText(ListTile, 'Folders'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'Tools'));
+    await settle(tester);
+    expect(state.byId(_id)!.folderIds, contains('tools'));
+  });
+
   testWidgets('on Android a long press opens a bottom sheet', (tester) async {
-    isAndroid = true;
-    addTearDown(() => isAndroid = Platform.isAndroid);
+    asAndroid();
     final state = await pumpApp(
       tester,
       const Size(412, 900),
@@ -754,7 +880,6 @@ void main() {
       'Auto-install',
       'Open download folder',
       'Send to phone',
-      'Download latest',
     ]) {
       expect(
         find.descendant(
@@ -767,7 +892,7 @@ void main() {
     }
 
     final auto = state.byId(_id)!.autoDownload;
-    await tester.tap(find.text('Download automatically'));
+    await tester.tap(find.text('Auto-download'));
     await settle(tester);
     expect(state.byId(_id)!.autoDownload, !auto);
   });

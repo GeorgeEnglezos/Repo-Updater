@@ -6,7 +6,6 @@ import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/library_store.dart';
-import 'package:repo_updater/services/update_checker.dart';
 import 'package:repo_updater/theme/app_theme.dart';
 import 'package:repo_updater/theme/ui_tokens.dart';
 import 'package:repo_updater/widgets/accounts.dart';
@@ -132,35 +131,51 @@ void main() {
     expect(state.accounts.of(Host.github), isNull);
   });
 
-  testWidgets('an expired token shows the banner, and Fix reopens the dialog', (
+  testWidgets(
+    'an expired token shows the banner, and Reconnect reopens the dialog',
+    (tester) async {
+      final state = make((login: 'me', error: null));
+      await pump(tester, state);
+      await connect(tester, 'old');
+
+      state.accounts.accountRejected(Host.github, 'old');
+      await tester.pump();
+      expect(find.text('@me, token expired'), findsOneWidget);
+      expect(find.textContaining('Checks continue signed out'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(TextButton, 'Reconnect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connect GitHub'), findsOneWidget);
+    },
+  );
+
+  testWidgets('on a phone an expired account keeps the width for its text', (
     tester,
   ) async {
-    final state = make((login: 'me', error: null));
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final state = make((login: 'someone-with-a-name', error: null));
     await pump(tester, state);
     await connect(tester, 'old');
-
     state.accounts.accountRejected(Host.github, 'old');
     await tester.pump();
-    expect(find.text('@me, token expired'), findsOneWidget);
-    expect(find.textContaining('Checks continue signed out'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(TextButton, 'Fix'));
-    await tester.pumpAndSettle();
-    expect(find.text('Connect GitHub'), findsOneWidget);
+    final login = tester.getRect(
+      find.text('@someone-with-a-name, token expired'),
+    );
+    for (final button in ['Reconnect', 'Disconnect']) {
+      expect(tester.getRect(rowButton(button)).top, greaterThan(login.bottom));
+    }
   });
 
   group('anonymous GitHub quota', () {
     final reset = fixedNow.add(const Duration(minutes: 40));
 
     Future<AppState> checked(Map<String, HostError> fail) async {
-      final state = AppState(
-        initial: LibraryData(projects: [fixtureProject('alpha')]),
+      final state = stateWith(
+        host: FakeHost({}, fail: fail),
+        data: LibraryData(projects: [fixtureProject('alpha')]),
         clock: () => fixedNow,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: FakeHost({}, fail: fail)},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
         checkToken: (_, _) async => (login: 'me', error: null),
       );
       await state.checkAll(announce: false);

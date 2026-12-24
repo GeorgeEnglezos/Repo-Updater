@@ -1,11 +1,11 @@
 part of 'installer.dart';
 
-/// What the sheet needs to know about a file before anything runs.
+/// What the install dialog needs to know about a file before anything runs.
 @immutable
 class Inspection {
   const Inspection({this.kind, this.type, this.executables = const []});
 
-  /// Null when it can't tell, and the sheet has to ask.
+  /// Null when it can't tell, and the dialog has to ask.
   final AppKind? kind;
   final InstallerType? type;
 
@@ -72,7 +72,7 @@ InstallFailure copyFailure(FileSystemException e, String os) {
   if (isDiskFull(e)) {
     return InstallFailure(diskFullReason, diskFullFix, details: details);
   }
-  final windows = os == 'windows';
+  final windows = os == Os.windows;
   final (reason, fix) = switch ((windows, e.osError?.errorCode)) {
     // Sharing or lock violation; ETXTBSY, a program that is running.
     (true, 32 || 33) ||
@@ -148,7 +148,8 @@ class InstallRequest {
   final AppKind kind;
   final InstallerType? type;
 
-  /// Relative to the app folder, with forward slashes.
+  /// Relative to the app folder, with forward slashes. Null when the file
+  /// has no program to open.
   final String? executable;
   final bool desktop;
   final bool silent;
@@ -164,18 +165,25 @@ class InstallRequest {
 enum InstallStatus { queued, running, waiting, unsure, done, failed }
 
 class InstallJob {
-  InstallJob._(this.request);
+  InstallJob._(this.request, {required this.unattended, this.restoring = false})
+    : watched = !unattended;
 
   final InstallRequest request;
+
+  /// Started by auto-install, not by the user.
+  final bool unattended;
+
+  /// Puts a backup back, which has a dialog of its own.
+  final bool restoring;
   InstallStatus status = InstallStatus.queued;
   InstallFailure? failure;
 
   /// Something that did not work although the app is in place.
   String? warning;
 
-  /// Shown on the sheet while running.
+  /// Shown in the dialog while running.
   String step = '';
 
-  /// False once the sheet is gone: a finished job then has nowhere to show.
-  bool watched = true;
+  /// False once the dialog is gone: a finished job then has nowhere to show.
+  bool watched;
 }

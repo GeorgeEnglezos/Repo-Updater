@@ -11,7 +11,8 @@ import 'settings.dart';
 
 /// The signed-in GitHub CLI's token, or null when `gh` is missing or signed
 /// out. Sent only to api.github.com, and saved on this device only when the
-/// user takes it as their sign-in during setup.
+/// user takes it as their sign-in during setup. Every check waits for this,
+/// so a `gh` that hangs gets less time than other tools.
 Future<String?> readGhToken() async {
   try {
     final r = await Process.run('gh', [
@@ -49,6 +50,9 @@ String _linkFileName(String name, String url) {
   return extension.hasMatch(inUrl) ? inUrl : name;
 }
 
+/// A token to ask a host with, and what to do once the host calls it dead.
+typedef _SignIn = ({String token, void Function() onDead});
+
 /// Who a token signs in as, or why it can't be used.
 typedef TokenCheck = ({String? login, HostError? error});
 
@@ -84,7 +88,16 @@ class RepoInfo {
   final List<Release> releases;
 }
 
-enum HostErrorKind { notFound, unauthorized, rateLimited, network, badResponse }
+enum HostErrorKind {
+  notFound,
+  unauthorized,
+  rateLimited,
+  network,
+
+  /// The host was reached, but has a failure of its own.
+  outage,
+  badResponse,
+}
 
 /// A failed fetch, with what the UI needs to explain it.
 class HostError {
@@ -96,11 +109,19 @@ class HostError {
   /// When a rate limit lifts, if the host said.
   final DateTime? resetAt;
 
+  /// The host gave no usable answer to any question right now.
+  bool get noAnswer =>
+      kind == HostErrorKind.network || kind == HostErrorKind.outage;
+
+  /// Says nothing about the repository itself, only about right now.
+  bool get temporary => noAnswer || kind == HostErrorKind.rateLimited;
+
   /// What happened and what to do, for the user. [message] is the raw text,
   /// kept for details.
   String get plain => switch (kind) {
     HostErrorKind.network =>
       "Couldn't reach the host. Check your connection, then try again.",
+    HostErrorKind.outage => 'The host is having problems. Try again later.',
     HostErrorKind.rateLimited =>
       'Request limit reached. Wait, or connect an account in Settings.',
     HostErrorKind.notFound =>
@@ -128,9 +149,17 @@ class FetchFailed extends FetchResult {
 
 /// A group's repository links, or why they could not be listed.
 class GroupResult {
-  const GroupResult({this.links = const [], this.error, this.name});
+  const GroupResult({
+    this.links = const [],
+    this.error,
+    this.name,
+    this.cutShort = false,
+  });
 
   final List<String> links;
+
+  /// The group is larger than what is read of one, so [links] is a part.
+  final bool cutShort;
   final HostError? error;
 
   /// The group's display name, when the host has one (star lists).
@@ -172,9 +201,12 @@ abstract interface class HostApi {
 /// Thrown inside a fetch to stop early; [_JsonApi.fetch] turns it into a
 /// [FetchFailed]. Never leaves this file.
 class _Stop implements Exception {
-  const _Stop(this.error, {this.status});
+  const _Stop(this.error, {this.status, this.signedIn = false});
   final HostError error;
   final int? status;
+
+  /// The host that answered had been given a token.
+  final bool signedIn;
 }
 
 /// Shared HTTP plumbing: auth, timeouts, status mapping, decoding. Each
@@ -182,23 +214,46 @@ class _Stop implements Exception {
 abstract class _JsonApi implements HostApi {
   _JsonApi(
     this.client, {
-    this.token,
+    String? token,
     this.timeout = const Duration(seconds: 20),
     this.onAccountRejected,
-  });
+  }) : savedToken = token;
 
   final http.Client client;
-  final String? token;
+
+  /// The user's sign-in from Settings.
+  final String? savedToken;
   final Duration timeout;
 
-  /// The host refused [token]. Requests carry on signed out, so no error
-  /// reaches the caller.
+  /// The host called [savedToken] dead. Requests carry on without it, so no
+  /// error reaches the caller.
   final void Function(String token)? onAccountRejected;
   bool _accountRejected = false;
 
-  /// [token], until the host refuses it.
-  String? get signIn => _accountRejected ? null : token;
+  /// The host's limit for requests without a sign-in is used up.
+  bool _signedOutLimited = false;
 
+  /// The sign-ins still usable, in the order [send] tries them.
+  Future<List<_SignIn>> _signIns() async => [
+    if (savedToken case final token? when !_accountRejected)
+      (
+        token: token,
+        onDead: () {
+          // Requests in flight together each hear of it.
+          if (_accountRejected) return;
+          _accountRejected = true;
+          onAccountRejected?.call(token);
+        },
+      ),
+  ];
+
+  /// The only origin a token is sent to.
+  String get home;
+
+  /// How [home] wants its token.
+  String get tokenScheme => 'Bearer';
+
+  /// For every request. The sign-in is not among them: [_follow] adds it.
   Map<String, String> get headers;
 
   /// Where the host says who is signed in.
@@ -223,15 +278,13 @@ abstract class _JsonApi implements HostApi {
   /// Where the README's raw text is.
   Uri readmeUrl(RepoRef ref);
 
-  /// [headers], unless the host needs another Accept for raw text.
-  Map<String, String> get readmeHeaders => headers;
+  /// The Accept for raw text, when the host needs another one for it.
+  String? get readmeAccept => null;
 
   @override
   Future<String?> readme(RepoRef ref) async {
     try {
-      final res = await send(
-        () => client.get(readmeUrl(ref), headers: readmeHeaders),
-      );
+      final res = await send(readmeUrl(ref), accept: readmeAccept);
       return utf8.decode(res.bodyBytes, allowMalformed: true);
     } on _Stop catch (s) {
       if (s.status == 404) return null;
@@ -294,12 +347,12 @@ abstract class _JsonApi implements HostApi {
     final links = <String>[];
     for (var page = 1; page <= _maxPages; page++) {
       final repos = (await getJson(Uri.parse('$url&page=$page')))! as List;
-      if (repos.isEmpty) break;
+      if (repos.isEmpty) return GroupResult(links: links);
       links.addAll(
         repos.cast<Map<String, Object?>>().map((r) => r[key]! as String),
       );
     }
-    return GroupResult(links: links);
+    return GroupResult(links: links, cutShort: true);
   }
 
   /// Raw release JSON. Pages stop at an empty one; 50 fits every host's cap.
@@ -322,41 +375,108 @@ abstract class _JsonApi implements HostApi {
     return releases;
   }
 
-  Future<Object?> getJson(Uri uri) async =>
-      jsonDecode((await send(() => client.get(uri, headers: headers))).body);
+  Future<Object?> getJson(Uri url) async => jsonDecode((await send(url)).body);
 
-  /// Runs [request], which reads [headers] each time, so a retry signs in
-  /// with whatever is still usable.
-  Future<http.Response> send(Future<http.Response> Function() request) async {
-    // Taken before sending: other requests in flight may change it.
-    final sentWithToken = signIn != null && !_usingCli;
-    final res = await request().timeout(timeout);
-    // A 403 can be about one repository; only a 401 is about the token.
-    if (res.statusCode == 401 && sentWithToken) {
-      if (!_accountRejected) {
-        _accountRejected = true;
-        onAccountRejected?.call(token!);
+  /// Asks [url] with each of [_signIns] in turn, then signed out. The first
+  /// answer that is not about the sign-in ends it. With a [body] it posts
+  /// that.
+  Future<http.Response> send(Uri url, {String? accept, String? body}) async {
+    _Stop? refusal;
+    for (final (:token, :onDead) in await _signIns()) {
+      try {
+        return await _sendAs(token, url, accept: accept, body: body);
+      } on _Stop catch (s) {
+        if (s.signedIn && s.status == 401) {
+          onDead();
+        } else if (s.signedIn && s.error.kind == HostErrorKind.unauthorized) {
+          // A 403 is about what was asked, as when an organization takes no
+          // tokens. The token stays good for the rest.
+          refusal = s;
+        } else {
+          throw _worthSaying(s, refusal);
+        }
       }
-      return send(request);
     }
-    final error = _statusError(res);
-    if (error != null) throw _Stop(error, status: res.statusCode);
-    return res;
+    // The signed-out limit is small: not spent on a refusal once used up.
+    if (refusal != null && _signedOutLimited) throw refusal;
+    try {
+      return await _sendAs(null, url, accept: accept, body: body);
+    } on _Stop catch (s) {
+      if (s.error.kind == HostErrorKind.rateLimited) _signedOutLimited = true;
+      throw _worthSaying(s, refusal);
+    }
   }
 
-  /// A refused CLI token is not the saved token's fault.
-  bool get _usingCli => false;
+  /// What to report once [last] ends a request that may have met a [refusal]
+  /// first. A refusal wins: the rate limit of the sign-in tried after it, say,
+  /// would stop the check for every other project. It doesn't win over no
+  /// answer at all, which passes and proves nothing.
+  _Stop _worthSaying(_Stop last, _Stop? refusal) =>
+      refusal == null || last.error.noAnswer ? last : refusal;
+
+  /// Asks [url] with [token]. Any answer but a good one is a [_Stop].
+  Future<http.Response> _sendAs(
+    String? token,
+    Uri url, {
+    String? accept,
+    String? body,
+  }) async {
+    final (res, signedIn) = await _follow(
+      token,
+      url,
+      accept: accept,
+      body: body,
+    ).timeout(timeout);
+    final error = _statusError(res);
+    if (error == null) return res;
+    throw _Stop(error, status: res.statusCode, signedIn: signedIn);
+  }
+
+  /// The one place a token is attached, and only for [home]. Redirects are
+  /// followed here, so every address on the way is held to that. Also says
+  /// whether the last one got the token.
+  Future<(http.Response, bool)> _follow(
+    String? token,
+    Uri url, {
+    String? accept,
+    String? body,
+  }) async {
+    var to = url;
+    for (var hops = 0; ; hops++) {
+      final signedIn = token != null && to.origin == home;
+      final request = http.Request(body == null ? 'GET' : 'POST', to)
+        ..followRedirects = false
+        ..headers.addAll({
+          ...headers,
+          'Accept': ?accept,
+          if (signedIn) 'Authorization': '$tokenScheme $token',
+        });
+      if (body != null) request.body = body;
+      final res = await http.Response.fromStream(await client.send(request));
+      final next = res.headers['location'];
+      if (next == null ||
+          body != null ||
+          hops == 5 ||
+          !const {301, 302, 303, 307, 308}.contains(res.statusCode)) {
+        return (res, signedIn);
+      }
+      to = to.resolve(next);
+    }
+  }
 
   HostError? _statusError(http.Response res) {
     if (res.statusCode >= 200 && res.statusCode < 300) return null;
     final h = res.headers;
     final retryAfter = int.tryParse(h['retry-after'] ?? '');
-    // GitHub's primary limit (remaining 0), its secondary limit (retry-after
-    // on a 403), and GitLab's 429 with ratelimit-reset.
+    // GitHub's primary limit (remaining 0), its secondary limit (a 403 with
+    // retry-after, or only words for it), and GitLab's 429 with
+    // ratelimit-reset.
     final limited =
         res.statusCode == 429 ||
         (res.statusCode == 403 &&
-            (h['x-ratelimit-remaining'] == '0' || retryAfter != null));
+            (h['x-ratelimit-remaining'] == '0' ||
+                retryAfter != null ||
+                res.body.toLowerCase().contains('rate limit')));
     if (limited) {
       final reset = int.tryParse(
         h['x-ratelimit-reset'] ?? h['ratelimit-reset'] ?? '',
@@ -378,9 +498,9 @@ abstract class _JsonApi implements HostApi {
       ),
       401 ||
       403 => const HostError(HostErrorKind.unauthorized, 'access denied'),
-      _ => HostError(
-        HostErrorKind.badResponse,
-        'host answered ${res.statusCode}',
+      final code => HostError(
+        code >= 500 ? HostErrorKind.outage : HostErrorKind.badResponse,
+        'host answered $code',
       ),
     };
   }
@@ -416,7 +536,7 @@ abstract class _JsonApi implements HostApi {
 
 /// api.github.com. 60 requests an hour anonymous, 5,000 with a token.
 /// [source] decides when the GitHub CLI's token is used. Without a usable
-/// CLI, requests use [token], or stay anonymous without one.
+/// CLI, requests use [savedToken], or stay anonymous without one.
 class GitHubApi extends _JsonApi {
   GitHubApi(
     super.client, {
@@ -426,79 +546,81 @@ class GitHubApi extends _JsonApi {
     this.source = GitHubSource.api,
     this.readCliToken = readGhToken,
     this.onTokenRejected,
-  });
+  }) : _cliFirst = source == GitHubSource.cli;
 
   final GitHubSource source;
   final Future<String?> Function() readCliToken;
 
-  /// GitHub refused the CLI's token. The requests carry on anonymously, so
+  /// GitHub called the CLI's token dead. The requests carry on without it, so
   /// no error reaches the caller.
   final void Function()? onTokenRejected;
 
   /// Read at most once per instance. The app builds a new instance for each
   /// check, so signing in to `gh` takes effect on the next one.
-  late final _cliToken = readCliToken();
-  String? _bearer;
+  late final _readCliToken = readCliToken();
 
   /// `gh auth token` does not validate, so GitHub may refuse what it returns.
   bool _cliRejected = false;
 
+  /// Whether the CLI's token is asked with, before any other. As a backup it
+  /// is from the first rate limit on.
+  bool _cliFirst;
+
+  Future<String?> get _cliToken async =>
+      _cliRejected ? null : await _readCliToken;
+
   @override
-  String get userUrl => 'https://api.github.com/user';
+  String get home => 'https://api.github.com';
+
+  @override
+  String get userUrl => '$home/user';
 
   @override
   Uri readmeUrl(RepoRef ref) =>
-      Uri.parse('https://api.github.com/repos/${ref.owner}/${ref.name}/readme');
+      Uri.parse('$home/repos/${ref.owner}/${ref.name}/readme');
 
   @override
-  Map<String, String> get readmeHeaders => {
-    ...headers,
-    'Accept': 'application/vnd.github.raw+json',
+  String get readmeAccept => 'application/vnd.github.raw+json';
+
+  @override
+  Map<String, String> get headers => const {
+    'Accept': 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'repo-updater',
   };
 
   @override
-  bool get _usingCli => _bearer != null;
+  Future<List<_SignIn>> _signIns() async => [
+    if (_cliFirst)
+      if (await _cliToken case final token?)
+        (
+          token: token,
+          onDead: () {
+            // Requests in flight together each hear of it.
+            if (_cliRejected) return;
+            _cliRejected = true;
+            onTokenRejected?.call();
+          },
+        ),
+    ...await super._signIns(),
+  ];
 
+  /// As a backup, the CLI's token joins once the others are rate limited.
   @override
-  Map<String, String> get headers {
-    final bearer = _bearer ?? signIn;
-    return {
-      'Accept': 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'repo-updater',
-      if (bearer != null) 'Authorization': 'Bearer $bearer',
-    };
-  }
-
-  @override
-  Future<http.Response> send(Future<http.Response> Function() request) async {
-    if (source == GitHubSource.cli && !_cliRejected) {
-      _bearer = await _cliToken;
-    }
-    // What this request goes out with; others in flight may change _bearer.
-    final sent = _bearer;
+  Future<http.Response> send(Uri url, {String? accept, String? body}) async {
+    final joined = _cliFirst;
     try {
-      return await super.send(request);
+      return await super.send(url, accept: accept, body: body);
     } on _Stop catch (s) {
-      if (s.error.kind == HostErrorKind.unauthorized && sent != null) {
-        if (!_cliRejected) {
-          _cliRejected = true;
-          _bearer = null;
-          // A 403 can be about one repository; only a 401 is the token.
-          if (s.status == 401) onTokenRejected?.call();
-        }
-        return send(request);
-      }
-      if (source != GitHubSource.cliBackup ||
+      if (joined ||
+          source != GitHubSource.cliBackup ||
           s.error.kind != HostErrorKind.rateLimited ||
-          sent != null ||
-          _cliRejected) {
+          await _cliToken == null) {
         rethrow;
       }
-      _bearer ??= await _cliToken;
-      if (_bearer == null) rethrow;
-      return send(request);
     }
+    _cliFirst = true;
+    return super.send(url, accept: accept, body: body);
   }
 
   @override
@@ -507,10 +629,7 @@ class GitHubApi extends _JsonApi {
     if (starList != null) return _loadStarList(group.name, starList);
     final name = Uri.encodeComponent(group.name);
     final list = group.stars ? 'starred' : 'repos';
-    return allLinks(
-      'https://api.github.com/users/$name/$list?per_page=100',
-      'html_url',
-    );
+    return allLinks('$home/users/$name/$list?per_page=100', 'html_url');
   }
 
   /// [login]'s star lists. Never throws.
@@ -537,10 +656,8 @@ class GitHubApi extends _JsonApi {
   Future<({List<Map<String, Object?>> lists, int? stars})> _starLists(
     String login,
   ) async {
-    if (source != GitHubSource.api && !_cliRejected) {
-      _bearer = await _cliToken;
-    }
-    if (_bearer == null && signIn == null) {
+    if (source != GitHubSource.api) _cliFirst = true;
+    if ((await _signIns()).isEmpty) {
       // GitHub CLI can't run on a phone.
       throw _Stop(
         HostError(
@@ -579,14 +696,15 @@ class GitHubApi extends _JsonApi {
     if (match == null) {
       throw const _Stop(HostError(HostErrorKind.notFound, 'no such list'));
     }
+    final name = match['name']! as String;
     final links = <String>[];
     String? after;
-    while (true) {
-      final page = await _graphql(_listItemsQuery, {
+    for (var page = 0; page < _JsonApi._maxPages; page++) {
+      final data = await _graphql(_listItemsQuery, {
         'id': match['id'],
         'after': after,
       });
-      final items = (page['node']! as Map)['items']! as Map;
+      final items = (data['node']! as Map)['items']! as Map;
       for (final item in items['nodes']! as List) {
         // A list can also hold things that are not repositories.
         final url = (item as Map)['url'];
@@ -594,10 +712,11 @@ class GitHubApi extends _JsonApi {
       }
       final info = items['pageInfo']! as Map;
       if (info['hasNextPage'] != true) {
-        return GroupResult(links: links, name: match['name']! as String);
+        return GroupResult(links: links, name: name);
       }
       after = info['endCursor']! as String;
     }
+    return GroupResult(links: links, name: name, cutShort: true);
   }
 
   Future<Map<String, Object?>> _graphql(
@@ -605,11 +724,8 @@ class GitHubApi extends _JsonApi {
     Map<String, Object?> variables,
   ) async {
     final res = await send(
-      () => client.post(
-        Uri.parse('https://api.github.com/graphql'),
-        headers: headers,
-        body: jsonEncode({'query': query, 'variables': variables}),
-      ),
+      Uri.parse('$home/graphql'),
+      body: jsonEncode({'query': query, 'variables': variables}),
     );
     final json = jsonDecode(res.body) as Map<String, Object?>;
     // GraphQL reports most failures in a 200 answer.
@@ -652,7 +768,7 @@ query($id: ID!, $after: String) {
 
   @override
   Future<RepoInfo> load(RepoRef ref, bool allReleases) async {
-    final base = 'https://api.github.com/repos/${ref.owner}/${ref.name}';
+    final base = '$home/repos/${ref.owner}/${ref.name}';
     final r = await getJson(Uri.parse(base)) as Map<String, Object?>;
     final releases = await releaseJson(base, allReleases);
     return RepoInfo(
@@ -675,15 +791,18 @@ class ForgejoApi extends _JsonApi {
     super.onAccountRejected,
   });
 
-  static const _home = 'https://codeberg.org';
-
-  /// codeberg.org, or the self-hosted server [ref] names. Give a client used
-  /// for self-hosted servers no token: it would go to every one of them.
-  String _base(RepoRef ref) =>
-      ref.server == null ? _home : 'https://${ref.server}';
+  @override
+  String get home => 'https://codeberg.org';
 
   @override
-  String get userUrl => '$_home/api/v1/user';
+  String get tokenScheme => 'token';
+
+  /// codeberg.org, or the self-hosted server [ref] names.
+  String _base(RepoRef ref) =>
+      ref.server == null ? home : 'https://${ref.server}';
+
+  @override
+  String get userUrl => '$home/api/v1/user';
 
   // README.md only, other names (README.rst, readme.md) need a
   // directory listing first.
@@ -693,15 +812,14 @@ class ForgejoApi extends _JsonApi {
   );
 
   @override
-  Map<String, String> get headers => {
+  Map<String, String> get headers => const {
     'Accept': 'application/json',
     'User-Agent': 'repo-updater',
-    if (signIn != null) 'Authorization': 'token $signIn',
   };
 
   @override
   Future<GroupResult> loadGroup(GroupRef group) => allLinks(
-    '$_home/api/v1/users/${Uri.encodeComponent(group.name)}/repos?limit=50',
+    '$home/api/v1/users/${Uri.encodeComponent(group.name)}/repos?limit=50',
     'html_url',
   );
 
@@ -730,15 +848,16 @@ class GitLabApi extends _JsonApi {
     super.onAccountRejected,
   });
 
-  static const _home = 'https://gitlab.com';
+  @override
+  String get home => 'https://gitlab.com';
 
   @override
-  String get userUrl => '$_home/api/v4/user';
+  String get userUrl => '$home/api/v4/user';
 
   // README.md only, like Forgejo.
   @override
   Uri readmeUrl(RepoRef ref) => Uri.parse(
-    '$_home/api/v4/projects/${_projectId(ref)}'
+    '$home/api/v4/projects/${_projectId(ref)}'
     '/repository/files/README.md/raw',
   );
 
@@ -746,16 +865,14 @@ class GitLabApi extends _JsonApi {
   String get loginField => 'username';
 
   @override
-  Map<String, String> get headers => {
+  Map<String, String> get headers => const {
     'Accept': 'application/json',
     'User-Agent': 'repo-updater',
-    // Not PRIVATE-TOKEN: a redirect to another host would carry it along.
-    if (signIn != null) 'Authorization': 'Bearer $signIn',
   };
 
   @override
   Future<GroupResult> loadGroup(GroupRef group) => allLinks(
-    '$_home/api/v4/groups/${Uri.encodeComponent(group.name)}/projects'
+    '$home/api/v4/groups/${Uri.encodeComponent(group.name)}/projects'
         '?include_subgroups=true&with_shared=false&per_page=100',
     'web_url',
   );
@@ -763,7 +880,7 @@ class GitLabApi extends _JsonApi {
   @override
   Future<RepoInfo> load(RepoRef ref, bool allReleases) async {
     final id = _projectId(ref);
-    final base = '$_home/api/v4/projects/$id';
+    final base = '$home/api/v4/projects/$id';
     final r = await getJson(Uri.parse(base)) as Map<String, Object?>;
     final releases = await releaseJson(base, allReleases);
     return RepoInfo(

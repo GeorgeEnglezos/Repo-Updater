@@ -3,27 +3,9 @@ import 'package:flutter/material.dart';
 
 import '../models/project.dart';
 import '../services/app_state.dart';
-import '../theme/ui_tokens.dart';
+import 'folder_dialogs.dart';
 import 'menu_button.dart';
-import 'project_actions.dart';
 import 'project_menu.dart';
-
-String _deleteNote(int projects, FolderSource source) {
-  final note = switch (projects) {
-    0 => 'No projects leave your library.',
-    1 => 'Its 1 project is removed from your library.',
-    _ => 'Its $projects projects are removed from your library.',
-  };
-  return switch (source) {
-    FolderSource.local => note,
-    FolderSource.githubList =>
-      '$note This does not change your list on GitHub.',
-    FolderSource.gitlabGroup =>
-      '$note This does not change your group on GitLab.',
-    FolderSource.codebergOrg =>
-      '$note This does not change your organization on Codeberg.',
-  };
-}
 
 /// The menu for one folder, opened by right-click or long press. Wraps the
 /// folder's sidebar item or chip.
@@ -39,32 +21,32 @@ class FolderMenu extends StatelessWidget {
   final Folder folder;
   final Widget child;
 
-  Future<void> _delete(BuildContext context) async {
-    final ok = await confirmDestructive(
-      context,
-      title: 'Delete ${folder.name}?',
-      body: _deleteNote(state.onlyInFolder(folder.id).length, folder.source),
-      action: 'Delete',
-    );
-    if (ok) await state.deleteFolder(folder.id);
-  }
-
   @override
   Widget build(BuildContext context) {
-    final error = context.ui.error;
     return MenuAnchor(
       consumeOutsideTap: true,
       menuChildren: [
         const MenuFocus(),
-        ...bulkActions(context, state, state.inFolder(folder.id)),
-        menuDivider,
-        menuItem(
-          Icons.delete_outline,
-          'Delete folder',
-          // A sync that finishes afterwards would write to a folder that's gone.
-          state.syncing(folder.id) ? null : () => _delete(context),
-          color: error,
-        ),
+        ...menuItems(context, [
+          bulkActions(context, state, state.inFolder(folder.id)),
+          [
+            MenuAction(
+              Icons.edit_outlined,
+              'Rename',
+              () => showRenameFolderDialog(context, state, folder),
+            ),
+            MenuAction(
+              Icons.delete_outline,
+              'Delete folder',
+              // A sync that finishes afterwards would write to a folder
+              // that's gone.
+              state.syncing(folder.id)
+                  ? null
+                  : () => showDeleteFolderDialog(context, state, folder),
+              destructive: true,
+            ),
+          ],
+        ]),
       ],
       builder: (context, menu, child) => Listener(
         // The folder counts as inside its menu, so a click on it wouldn't close

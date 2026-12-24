@@ -47,7 +47,22 @@ class GroupRef {
 
   /// Used when the host does not name the group itself.
   String get folderName => stars ? '$name stars' : name;
+
+  @override
+  bool operator ==(Object other) =>
+      other is GroupRef &&
+      other.host == host &&
+      other.name.toLowerCase() == name.toLowerCase() &&
+      other.stars == stars &&
+      other.list == list;
+
+  @override
+  int get hashCode => Object.hash(host, name.toLowerCase(), stars, list);
 }
+
+/// The links in [text], one per line or separated by spaces or commas.
+List<String> splitLinks(String text) =>
+    text.split(RegExp(r'[\s,]+')).where((t) => t.isNotEmpty).toList();
 
 const _hosts = {
   'github.com': Host.github,

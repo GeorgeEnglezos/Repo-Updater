@@ -26,9 +26,9 @@ Repo Updater groups, downloads, installs and updates all the git projects you wa
 - **Add projects** by link, paste many links at once, or import a user's repositories, your starred repositories, a GitHub star list or a GitLab group.
 - **Check for updates** on launch, on a schedule or by hand.
 - Set a wait time, so a release counts only after it has been out for a while. A release that gets pulled within that time never reaches you.
-- The app **picks the right file for your OS and CPU** from each release, and remembers the one you choose.
+- The app **picks the right file for your OS and CPU** from each release. When several fit equally it asks, and remembers the one you choose.
 - Several downloads run at once, resume after a dropped connection, and are checked against published **SHA-256 sums**.
-- The app **runs installers** (Inno Setup, NSIS, MSI, deb, rpm, pkg, dmg, apk, AppImage) or **unpacks portable apps**, keeping a backup so you can undo.
+- The app **runs installers** (Inno Setup, NSIS, MSI, deb, rpm, pkg, dmg, apk, AppImage) or **unpacks portable apps**, keeping the version before so you can restore it from the Releases tab.
 - Select several projects and install their **APKs on a USB-connected Android phone** in one go, over adb.
 
 ## Getting started
@@ -46,14 +46,16 @@ Download the file for your platform from [Releases](../../releases):
 
 ### First run
 
-A short setup walks you through signing in and adding projects.
+A short setup walks you through connecting GitHub and adding projects.
 
 ## Features
 
 ### Library
 
 - **Folders** you make yourself, or folders linked to a star list or group. **Sync** pulls in projects added there since.
+- Rename or delete a folder from its menu. Deleting keeps its projects, unless you tick to remove them too, with or without their downloaded files and installed apps.
 - Open a project's menu by right-click, long press or the three dots.
+- Press **Select** to pick several projects, then check, download, move or remove them together. Ctrl and Shift click pick too.
 
 <table>
   <tr>
@@ -70,7 +72,7 @@ A short setup walks you through signing in and adding projects.
 
 ### Repo information
 
-Each project opens in a side panel with README, Latest release, Releases and Settings tabs. Choose file picks a different file from the release. Per project you can turn checks off, turn on **Auto-download**, pick a download folder and extra platforms, or mark it **download-only**. Right-click a project for quick actions: update, check now, Auto-download, Auto-install, platforms, folders, open on GitHub, copy the link, open its download folder or remove it.
+Each project opens in a side panel with README, Latest release, Releases and Settings tabs. When several files of a release fit your device equally, Choose file asks which one you want and remembers it for later releases; the download icon beside a file under All files fetches any other one, just that once. Per project you can turn checks off, turn on **Auto-download** or **Auto-install**, pick a download folder and extra platforms, or mark it **download-only**. Right-click a project for quick actions: update, check now, Auto-download, Auto-install, platforms, folders, open on GitHub, copy the link, open its download folder or remove it.
 
 <div align="center">
    <img width="100%" alt="Opening HandBrake's side panel, going through its README, Latest release, Releases and Settings tabs, then right-clicking it to show the project menu with its Platforms and Folders submenus" src="Docs/media/repo-info.gif" />
@@ -78,14 +80,15 @@ Each project opens in a side panel with README, Latest release, Releases and Set
 
 ### Downloads and installs
 
-- Turn on **Auto-download** or **Auto-install** in a project's menu. Auto-install needs a **silent installer** (see [What works where](#what-works-where)).
+- Turn on **Auto-download** or **Auto-install** in a project's menu or Settings tab. Auto-install needs a **silent installer** (see [What works where](#what-works-where)).
 - **Settings > Downloads** can pause all automatic installs, or only those of one kind, such as MSI installers.
 - Choose **how many downloads** run at once.
+- Keep **old releases** instead of replacing them: the last one or all, for every project or just one.
 - Save files for **other platforms** too, for example an APK to copy to a phone.
 - On Windows, installers that need admin rights show the User Account Control prompt first. Portable apps are unpacked with a **backup and an undo**.
 - Add **desktop shortcuts** for portable apps if you want them.
 - **Send an APK** to an Android phone over adb.
-- The **library lives in the download folder**, so if you sync that folder between computers, the library comes along.
+- The **library lives in the download folder**, so copying that folder to another computer brings the library along.
 
 ### Settings
 
@@ -124,14 +127,22 @@ Installers not listed under Auto-install open their own window or ask for your p
 
 ## Building from source
 
-You need the [Flutter SDK](https://docs.flutter.dev/get-started/install) (Dart ^3.11):
+You need the [Flutter SDK](https://docs.flutter.dev/get-started/install), 3.41 or later (releases are built with 3.41.1), and the tools for what you build. `flutter doctor` checks the ones Flutter itself needs.
+
+| To build | Install |
+|----------|---------|
+| Windows app | Visual Studio with the "Desktop development with C++" workload |
+| Windows installer | [Inno Setup 6](https://jrsoftware.org/isinfo.php) |
+| macOS app | Xcode and CocoaPods |
+| Linux app | `clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libayatana-appindicator3-dev` (Debian and Ubuntu package names) |
+| Android APK | Android SDK and JDK 17 |
 
 ```bash
 flutter pub get
 flutter run -d windows    # or: -d macos / -d linux / an Android device
 ```
 
-`build.bat` (Windows) and `build.sh` (any OS) make release builds of the desktop app for the OS you are on, plus the Android APK. The Windows installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php). On Linux, install `libsecret-1-dev`, `libjsoncpp-dev` and `libayatana-appindicator3-dev` first.
+`build.bat` (Windows) and `build.sh` (any OS) make release builds of the desktop app for the OS you are on, plus the Android APK, so they need the Android tools too. On Windows they also make the installer. The builds go to `repo-updater-build` on your Desktop, replacing the last ones there.
 
 See the [Codebase Reference](Docs/CODEBASE_REFERENCE.md) for how the code is organized, and [Troubleshooting](Docs/TROUBLESHOOTING.md) for common problems.
 

@@ -1,7 +1,8 @@
 part of 'installer.dart';
 
 /// The CPU in a Windows (PE) or Linux (ELF) program's header, or null for
-/// anything else. 32-bit builds count as unknown: they run on both CPUs.
+/// anything else. 32-bit builds count as unknown, so only their file name can
+/// warn about them.
 String? headerArch(Uint8List b) {
   final d = ByteData.sublistView(b);
   if (b.length >= 0x14 &&
@@ -25,22 +26,6 @@ String? headerArch(Uint8List b) {
     0xaa64 => 'arm64',
     _ => null,
   };
-}
-
-/// A program the system lists as installed.
-@immutable
-class InstalledProgram {
-  const InstalledProgram({
-    required this.name,
-    this.version = '',
-    this.folder,
-    this.executable,
-  });
-
-  final String name;
-  final String version;
-  final String? folder;
-  final String? executable;
 }
 
 /// Reads `reg query /s` output over the Uninstall keys. Entries with no
@@ -177,6 +162,34 @@ List<InstalledProgram> matchPrograms(
     ..sort((a, b) => rank(a).compareTo(rank(b)));
 }
 
+/// [app]'s program relative to its folder, with forward slashes. Null when it
+/// has none there.
+String? programOf(InstalledApp app) {
+  final (folder, program) = (app.folder, app.executable);
+  return folder == null || program == null || !path.isWithin(folder, program)
+      ? null
+      : path.split(path.relative(program, from: folder)).join('/');
+}
+
+/// Whether [kept] is a copy of the release [tag]. Its version can come from
+/// the name of its folder, which can't hold every character of a tag.
+bool isCopyOf(KeptVersion kept, String tag) =>
+    safeName(kept.version) == safeName(tag);
+
+/// The entry in [programs] that [app] is linked to, under its new name when
+/// an update changed the version in it.
+InstalledProgram? entryOf(InstalledApp? app, List<InstalledProgram> programs) =>
+    app?.systemName == null
+    ? null
+    : programs.where((p) => p.name == app!.systemName).firstOrNull ??
+          renamed(app!, programs);
+
+/// Whether [program] is still in [listed], whatever its version is by now.
+bool stillListed(InstalledProgram program, List<InstalledProgram> listed) {
+  final want = _unversioned(program.name);
+  return listed.any((p) => _unversioned(p.name) == want);
+}
+
 /// The entry [app] became when an update changed the version in its name:
 /// the one with the same name otherwise, told apart by folder if need be.
 InstalledProgram? renamed(InstalledApp app, List<InstalledProgram> programs) {
@@ -242,13 +255,21 @@ List<String> withoutSharedFolder(List<String> entries) {
 }
 
 List<List<String>> _split(List<String> entries) => [
-  for (final e in entries)
-    e
-        .replaceAll(r'\', '/')
-        .split('/')
-        .where((s) => s.isNotEmpty && s != '.')
-        .toList(),
-].where((s) => s.isNotEmpty).toList();
+  for (final e in entries) ?_partsOf(e),
+];
+
+/// The folders and name of an archive's [entry]. Null when it has none, or
+/// when it could leave the app folder: an absolute path, a drive letter or
+/// any `..`.
+List<String>? _partsOf(String entry) {
+  final name = entry.replaceAll(r'\', '/');
+  final parts = name.split('/').where((s) => s.isNotEmpty && s != '.').toList();
+  final leaves =
+      name.startsWith('/') ||
+      RegExp('^[A-Za-z]:').hasMatch(name) ||
+      parts.contains('..');
+  return leaves || parts.isEmpty ? null : parts;
+}
 
 bool _isWrapped(List<List<String>> split) =>
     split.isNotEmpty &&

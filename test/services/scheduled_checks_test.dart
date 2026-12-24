@@ -30,16 +30,15 @@ void main() {
   });
 
   group('launch', () {
-    AppState launchedAfter(Duration sinceLastCheck) => AppState(
+    AppState launchedAfter(Duration sinceLastCheck) => stateWith(
       clock: () => now,
-      initial: LibraryData(
+      data: LibraryData(
         projects: const [],
         settings: Settings(
           checkMinutes: 60,
           lastCheck: now.subtract(sinceLastCheck),
         ),
       ),
-      checkerFor: (s) => UpdateChecker(hosts: {}, clock: () => now),
     );
 
     test('skips the check when the last one is recent', () {
@@ -53,21 +52,18 @@ void main() {
     });
   });
 
-  group('offline', () {
+  group('no answer from any host', () {
     const down = HostError(HostErrorKind.network, 'network error: down');
     var clock = now;
     late FakeHost host;
 
-    AppState make() => AppState(
+    AppState make() => stateWith(
+      hosts: () => {Host.github: host},
       clock: () => clock,
-      initial: LibraryData(
+      checkClock: () => clock,
+      data: LibraryData(
         projects: [fixtureProject('tunebox'), fixtureProject('emuhub')],
         settings: Settings(lastCheck: now.subtract(const Duration(hours: 2))),
-      ),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {Host.github: host},
-        clock: () => clock,
-        window: s.window,
       ),
     );
 
@@ -80,7 +76,7 @@ void main() {
       final state = make();
       final before = state.lastChecked;
       await state.checkAll();
-      expect(state.offline, isTrue);
+      expect(state.noAnswer, isTrue);
       expect(state.lastChecked, before);
       expect(state.projects.first.state, isNot(ProjectState.error));
     });
@@ -89,18 +85,18 @@ void main() {
       host = FakeHost({'emuhub': repoInfo([])}, fail: {'tunebox': down});
       final state = make();
       await state.checkAll();
-      expect(state.offline, isFalse);
+      expect(state.noAnswer, isFalse);
       expect(state.lastChecked, now);
     });
 
-    test('offline tries again soon, not after a full interval', () async {
+    test('is tried again soon, not after a full interval', () async {
       final state = make();
       await state.checkAll();
       expect(state.checkIsDue(now), isFalse);
 
-      clock = now.add(AppState.offlineRetry - const Duration(minutes: 1));
+      clock = now.add(AppState.noAnswerRetry - const Duration(minutes: 1));
       expect(state.checkIsDue(now), isFalse);
-      clock = now.add(AppState.offlineRetry);
+      clock = now.add(AppState.noAnswerRetry);
       expect(state.checkIsDue(now), isTrue);
     });
 
@@ -111,7 +107,7 @@ void main() {
       host = FakeHost({'tunebox': repoInfo([]), 'emuhub': repoInfo([])});
       state.backOnline();
       await pumpEventQueue();
-      expect(state.offline, isFalse);
+      expect(state.noAnswer, isFalse);
       expect(state.lastChecked, now);
     });
 
@@ -124,20 +120,25 @@ void main() {
       expect(host.asked, hasLength(4), reason: 'two rounds of two projects');
     });
 
-    test('wasOffline needs a network failure and no answer', () {
+    test('needs a failure to answer, and nothing else', () {
       final p = fixtureProject('tunebox');
       final paused = p.copyWith(state: ProjectState.paused);
       final network = CheckResult(p, error: down);
+      final outage = CheckResult(
+        p,
+        error: const HostError(HostErrorKind.outage, '503'),
+      );
       final limited = CheckResult(
         p,
         error: const HostError(HostErrorKind.rateLimited, 'limit'),
       );
 
-      expect(wasOffline([network, CheckResult(paused)]), isTrue);
-      expect(wasOffline([network, limited]), isFalse);
-      expect(wasOffline([network, CheckResult(p)]), isFalse);
-      expect(wasOffline([CheckResult(paused)]), isFalse);
-      expect(wasOffline([]), isFalse);
+      expect(gotNoAnswer([network, CheckResult(paused)]), isTrue);
+      expect(gotNoAnswer([outage, CheckResult(paused)]), isTrue);
+      expect(gotNoAnswer([network, limited]), isFalse);
+      expect(gotNoAnswer([network, CheckResult(p)]), isFalse);
+      expect(gotNoAnswer([CheckResult(paused)]), isFalse);
+      expect(gotNoAnswer([]), isFalse);
     });
 
     test('a network while online does not start a check', () async {
@@ -200,6 +201,15 @@ void main() {
     expect(s.lastCheck, now);
   });
 
+  test('a phone checks less often until told otherwise', () {
+    const chosen = Settings(checkMinutes: 15);
+    final desktop = const Settings().checkEvery;
+    final chosenOnDesktop = chosen.checkEvery;
+    asAndroid();
+    expect(const Settings().checkEvery, greaterThan(desktop));
+    expect(chosen.checkEvery, chosenOnDesktop);
+  });
+
   test('a library from before these settings has not been asked', () {
     final s = Settings.fromJson(const {});
     expect(s.keepRunning, isNull);
@@ -207,7 +217,10 @@ void main() {
   });
 
   test('only the first copy of the app holds the port', () async {
-    const port = 47699;
+    // A port that was free a moment ago, so no other run or program has it.
+    final free = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = free.port;
+    await free.close();
     var relaunched = 0;
     expect(await claimInstance(() => relaunched++, port: port), isTrue);
     expect(await claimInstance(() {}, port: port), isFalse);
@@ -233,29 +246,26 @@ void main() {
   group('autoCheck', () {
     late FakeHost host;
 
-    AppState stateWith(Settings s, {bool metered = false}) {
+    AppState withSettings(Settings s, {bool metered = false}) {
       host = FakeHost({});
-      return AppState(
-        initial: LibraryData(projects: [fixtureProject('a')], settings: s),
+      return stateWith(
+        host: host,
+        data: LibraryData(projects: [fixtureProject('a')], settings: s),
         clock: () => now,
+        checkClock: () => now,
         isMetered: () async => metered,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: host},
-          clock: () => now,
-          window: s.window,
-        ),
       );
     }
 
     test('runs and remembers when', () async {
-      final state = stateWith(const Settings());
+      final state = withSettings(const Settings());
       await state.autoCheck();
       expect(host.asked, hasLength(1));
       expect(state.settings.lastCheck, now);
     });
 
     test('pausing from the menu stops it, and resuming starts it', () async {
-      final state = stateWith(const Settings());
+      final state = withSettings(const Settings());
       state.pause(CheckPause.hour);
       await state.autoCheck();
       expect(host.asked, isEmpty);
@@ -265,7 +275,7 @@ void main() {
     });
 
     test('does nothing while paused, but Check now still works', () async {
-      final state = stateWith(
+      final state = withSettings(
         Settings(pausedUntil: now.add(const Duration(minutes: 1))),
       );
       expect(state.paused, isTrue);
@@ -276,14 +286,14 @@ void main() {
     });
 
     test('a metered network only stops it when the setting is on', () async {
-      final strict = stateWith(
+      final strict = withSettings(
         const Settings(unmeteredOnly: true),
         metered: true,
       );
       await strict.autoCheck();
       expect(host.asked, isEmpty);
 
-      final relaxed = stateWith(const Settings(), metered: true);
+      final relaxed = withSettings(const Settings(), metered: true);
       await relaxed.autoCheck();
       expect(host.asked, hasLength(1));
     });

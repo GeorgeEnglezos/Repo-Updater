@@ -1,13 +1,22 @@
+// Test data, fakes and the app's state. Helpers that pump widgets are in
+// pump.dart.
+
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repo_updater/models/project.dart';
+import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/asset_picker.dart';
+import 'package:repo_updater/services/device.dart';
+import 'package:repo_updater/services/downloads.dart';
 import 'package:repo_updater/services/hosts.dart';
+import 'package:repo_updater/services/installer.dart';
+import 'package:repo_updater/services/library_store.dart';
+import 'package:repo_updater/services/notifications.dart';
 import 'package:repo_updater/services/repo_ref.dart';
-
-/// Test-only data. The app itself starts with an empty library.
+import 'package:repo_updater/services/update_checker.dart';
 
 final fixedNow = DateTime.utc(2026, 11, 3, 12);
 
@@ -51,6 +60,41 @@ Future<void> deleteWhenFree(Directory dir) => until(() {
   }
   return !dir.existsSync();
 });
+
+/// The library file at [path] while another program holds it: the first
+/// [refusals] reads fail, and so does every rename and copy.
+class HeldFile extends Fake implements File {
+  HeldFile(this.path, {this.refusals = 1000});
+
+  @override
+  final String path;
+  int refusals;
+
+  late final _real = File(path);
+  late final _held = FileSystemException('in use', path);
+
+  @override
+  Directory get parent => _real.parent;
+
+  @override
+  Future<bool> exists() => _real.exists();
+
+  @override
+  Future<Uint8List> readAsBytes() async =>
+      refusals-- > 0 ? throw _held : await _real.readAsBytes();
+
+  @override
+  Future<File> rename(String newPath) async => throw _held;
+
+  @override
+  Future<File> copy(String newPath) async => throw _held;
+}
+
+/// Makes the app look like the Android one until the test ends.
+void asAndroid() {
+  isAndroid = true;
+  addTearDown(() => isAndroid = Platform.isAndroid);
+}
 
 /// Skip reason for a test that installs Windows files (.msi, .exe, .zip)
 /// through AppState, which asks the device's own OS what it can install.
@@ -149,6 +193,64 @@ final fixtureProjects = [
     release: rel('v7.0.2', const Duration(days: 4)),
   ),
 ];
+
+final fullLibrary = LibraryData(
+  folders: fixtureFolders,
+  projects: fixtureProjects,
+);
+
+/// The app's state over [data], whose checks ask [host] as GitHub. [hosts]
+/// takes its place for other hosts, or for a host a test swaps later: it is
+/// read again for every check. [clock] is the app's own, [checkClock] what
+/// the age of a release is counted from; both stand still at [fixedNow].
+AppState stateWith({
+  LibraryData data = const LibraryData(),
+  HostApi? host,
+  Map<Host, HostApi> Function()? hosts,
+  DateTime Function()? clock,
+  DateTime Function()? checkClock,
+  LibraryStore? store,
+  String defaultDownloadRoot = '',
+  bool hasTray = false,
+  bool background = false,
+  Future<bool> Function()? loginItemOn,
+  Future<bool> Function(bool)? setLoginItem,
+  Future<String?> Function()? readCliToken,
+  Future<TokenCheck> Function(Host, String)? checkToken,
+  Future<void> Function(Note)? notify,
+  Future<void> Function(String)? unnotify,
+  Future<bool> Function()? notificationsAllowed,
+  Future<bool> Function()? isMetered,
+  Future<FetchResult> Function()? fetchSelf,
+  DownloadService? downloads,
+  InstallService? installs,
+}) {
+  final github = host ?? FakeHost({});
+  return AppState(
+    initial: data,
+    checkerFor: (s) => UpdateChecker(
+      hosts: hosts?.call() ?? {Host.github: github},
+      clock: checkClock ?? () => fixedNow,
+      window: s.window,
+    ),
+    clock: clock ?? () => fixedNow,
+    store: store,
+    defaultDownloadRoot: defaultDownloadRoot,
+    hasTray: hasTray,
+    background: background,
+    loginItemOn: loginItemOn,
+    setLoginItem: setLoginItem,
+    readCliToken: readCliToken,
+    checkToken: checkToken,
+    notify: notify,
+    unnotify: unnotify,
+    notificationsAllowed: notificationsAllowed,
+    isMetered: isMetered,
+    fetchSelf: fetchSelf,
+    downloads: downloads,
+    installs: installs,
+  );
+}
 
 /// Answers from a fixed table or with an error, and records what it was asked.
 class FakeHost implements HostApi {

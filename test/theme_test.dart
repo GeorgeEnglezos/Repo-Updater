@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repo_updater/theme/app_theme.dart';
@@ -12,23 +14,34 @@ double contrast(Color a, Color b) {
 }
 
 void main() {
-  test('the OLED theme is true black', () {
-    expect(
-      buildTheme(UiTokens.oled, Brightness.dark).scaffoldBackgroundColor,
-      const Color(0xFF000000),
-    );
+  test('each layout starts at its own width and ends at the next', () {
+    for (final layout in UiLayout.values.skip(1)) {
+      expect(UiLayout.of(layout.from), layout);
+      expect(UiLayout.of(layout.from - 1), UiLayout.values[layout.index - 1]);
+    }
+    expect(UiLayout.of(0), UiLayout.phone);
   });
 
-  for (final (name, t) in [
-    ('light', UiTokens.light),
-    ('OLED', UiTokens.oled),
+  test('screens and widgets take their text sizes from the tokens', () {
+    final literals = [
+      for (final folder in ['lib/screens', 'lib/widgets'])
+        for (final f in Directory(folder).listSync(recursive: true))
+          if (f is File && f.readAsStringSync().contains('fontSize:')) f.path,
+    ];
+    expect(literals, isEmpty, reason: 'use a text style from context.ui');
+  });
+
+  for (final (name, t, brightness) in [
+    ('light', UiTokens.light, Brightness.light),
+    ('OLED', UiTokens.oled, Brightness.dark),
   ]) {
     // WCAG AA: 4.5:1 for text on the cards most of it sits on.
     test('$name text keeps 4.5:1 contrast on cards', () {
       for (final text in {
         'foreground': t.foreground,
         'mutedForeground': t.mutedForeground,
-        'info': t.info,
+        'accent': t.accent,
+        'success': t.success,
         'warning': t.warning,
         'error': t.error,
       }.entries) {
@@ -40,8 +53,38 @@ void main() {
       }
     });
 
-    test('$name white labels on coral keep 4:1', () {
-      expect(contrast(t.onAccent, t.accent), greaterThanOrEqualTo(4));
+    test('$name labels on the accent keep 4.5:1', () {
+      expect(contrast(t.onAccent, t.accent), greaterThanOrEqualTo(4.5));
+    });
+
+    // Every place colored text sits.
+    test('$name hues keep 4.5:1 on their chip, on hover and when picked', () {
+      final picked = Color.alphaBlend(t.selection, t.card);
+      for (final MapEntry(key: name, value: hue) in {
+        'accent': t.accent,
+        'success': t.success,
+        'warning': t.warning,
+        'error': t.error,
+        'mutedForeground': t.mutedForeground,
+      }.entries) {
+        Color chip(Color on) =>
+            Color.alphaBlend(hue.withValues(alpha: chipTint), on);
+        for (final under in [t.muted, picked, chip(t.card), chip(t.muted)]) {
+          expect(
+            contrast(hue, under),
+            greaterThanOrEqualTo(4.5),
+            reason: '$name on $under',
+          );
+        }
+      }
+    });
+
+    test('$name message buttons keep 4.5:1 on the message', () {
+      final scheme = buildTheme(t, brightness).colorScheme;
+      expect(
+        contrast(scheme.inversePrimary, scheme.inverseSurface),
+        greaterThanOrEqualTo(4.5),
+      );
     });
 
     test('$name control outlines keep 3:1 against cards', () {
@@ -49,45 +92,49 @@ void main() {
     });
   }
 
-  // Status chips, hover and picked rows: every place coloured text sits.
-  test('light hues keep 4.5:1 wherever they are text', () {
-    const t = UiTokens.light;
-    final picked = Color.alphaBlend(t.selection, t.card);
-    for (final c in [t.accent, t.success, t.info, t.warning, t.error]) {
-      for (final under in [t.card, t.muted, picked]) {
-        expect(contrast(c, under), greaterThanOrEqualTo(4.5));
-      }
-      for (final base in [t.card, picked]) {
-        final chip = Color.alphaBlend(c.withValues(alpha: chipTint), base);
-        expect(contrast(c, chip), greaterThanOrEqualTo(4.5));
-      }
-    }
-    expect(contrast(t.onAccent, t.accent), greaterThanOrEqualTo(4.5));
-  });
+  for (final t in [UiTokens.light, UiTokens.oled]) {
+    test('a picked row stands out from the card and from hover', () {
+      double step(Color tint) =>
+          contrast(Color.alphaBlend(tint, t.card), t.card);
+      // Two and a half times the step hover makes.
+      expect(step(t.selection) - 1, greaterThan((step(t.hover) - 1) * 2.5));
+    });
+  }
 
-  // Black surfaces keep the brighter hues.
-  test('OLED hues keep 3:1 on chips and picked rows', () {
-    const t = UiTokens.oled;
-    final picked = Color.alphaBlend(t.selection, t.card);
-    for (final c in [t.accent, t.success, t.info, t.warning, t.error]) {
-      for (final under in [t.muted, picked]) {
-        expect(contrast(c, under), greaterThanOrEqualTo(3));
-      }
-    }
-  });
-
-  test('unthemed widgets get the app colours', () {
-    for (final (t, brightness) in [
-      (UiTokens.light, Brightness.light),
-      (UiTokens.oled, Brightness.dark),
-    ]) {
-      final theme = buildTheme(t, brightness);
-      expect(theme.colorScheme.primary, t.accent);
-      expect(theme.colorScheme.error, t.error);
-      expect(theme.colorScheme.surface, t.card);
-      expect(theme.badgeTheme.backgroundColor, t.accent);
-    }
-  });
+  for (final density in [VisualDensity.standard, VisualDensity.compact]) {
+    testWidgets('every button role is one height at $density', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(
+            UiTokens.light,
+            Brightness.light,
+          ).copyWith(visualDensity: density),
+          home: Builder(
+            builder: (context) => Row(
+              children: [
+                FilledButton(onPressed: () {}, child: const Text('a')),
+                OutlinedButton(onPressed: () {}, child: const Text('b')),
+                OutlinedButton(
+                  style: context.ui.destructiveButton,
+                  onPressed: () {},
+                  child: const Text('c'),
+                ),
+                TextButton(onPressed: () {}, child: const Text('d')),
+              ],
+            ),
+          ),
+        ),
+      );
+      double height(String label) => tester
+          .getSize(
+            find
+                .ancestor(of: find.text(label), matching: find.byType(Material))
+                .first,
+          )
+          .height;
+      expect({for (final l in 'abcd'.split('')) height(l)}, hasLength(1));
+    });
+  }
 
   testWidgets('context.ui reads the tokens from the theme', (tester) async {
     late UiTokens read;

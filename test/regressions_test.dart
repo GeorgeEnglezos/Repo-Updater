@@ -12,32 +12,25 @@ import 'package:repo_updater/screens/add_dialog.dart';
 import 'package:repo_updater/screens/project_detail_screen.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/downloads.dart';
+import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
-import 'package:repo_updater/services/update_checker.dart';
-import 'package:repo_updater/theme/app_theme.dart';
-import 'package:repo_updater/theme/ui_tokens.dart';
+import 'package:repo_updater/services/settings.dart';
+import 'package:repo_updater/widgets/status.dart';
 
 import 'fixtures.dart';
-import 'screens_test.dart' show openProject, settle, tapNav;
-import 'widget_test.dart' show card, fullLibrary, pumpApp, stateWith;
+import 'pump.dart';
 
 const _desktop = Size(1280, 900);
 
 AppState _adder({SlowHost? host, Map<String, List<String>>? groups}) =>
-    AppState(
-      checkerFor: (s) => UpdateChecker(
-        hosts: {
-          Host.github:
-              host ??
-              FakeHost({
-                for (final n in ['one', 'two', 'three'])
-                  n: repoInfo([rel('v1', const Duration(days: 3))]),
-              }, groups: groups ?? const {}),
-        },
-        clock: () => fixedNow,
-        window: s.window,
-      ),
+    stateWith(
+      host:
+          host ??
+          FakeHost({
+            for (final n in ['one', 'two', 'three'])
+              n: repoInfo([rel('v1', const Duration(days: 3))]),
+          }, groups: groups ?? const {}),
     );
 
 const _three = 'github.com/acme/one github.com/acme/two github.com/acme/three';
@@ -95,21 +88,7 @@ void main() {
             n: repoInfo([rel('v1', const Duration(days: 3))]),
         }),
       );
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildTheme(UiTokens.light, Brightness.light),
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: TextButton(
-                onPressed: () => showAddDialog(context, state),
-                child: const Text('open'),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
+      await openWith(tester, (context) => showAddDialog(context, state));
       await tester.enterText(
         find.byType(TextField),
         names.map((n) => 'github.com/acme/$n').join(' '),
@@ -162,20 +141,33 @@ void main() {
     }
   });
 
-  testWidgets('grid cards in Notifications line their buttons up', (
-    tester,
-  ) async {
-    final state = await pumpApp(tester, _desktop);
-    await state.updateSettings(state.settings.copyWith(gridView: true));
-    await tapNav(tester, 'Notifications');
-    final skip = find.widgetWithText(OutlinedButton, 'Skip this release');
-    final main = find
-        .descendant(
-          of: find.ancestor(of: skip.first, matching: find.byType(Wrap)).first,
-          matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
-        )
-        .first;
-    expect(tester.getTopLeft(main).dx, tester.getTopLeft(skip.first).dx);
+  testWidgets('grid cards in Updates line their buttons up', (tester) async {
+    final release = Release(
+      tag: 'v2',
+      publishedAt: fixedNow.subtract(const Duration(days: 3)),
+      assets: const [
+        Asset(fileName: 'a.zip', sizeBytes: 1, url: 'https://dl/a.zip'),
+      ],
+    );
+    final state = stateWith(
+      data: LibraryData(
+        settings: const Settings(gridView: true),
+        projects: [
+          fixtureProject(
+            'tool',
+            state: ProjectState.updateAvailable,
+            release: release,
+            seen: 'v1',
+          ),
+        ],
+      ),
+    );
+    await pumpApp(tester, _desktop, state: state);
+    await tapNav(tester, 'Updates');
+    final skip = tester.getRect(find.byTooltip('Skip this release'));
+    final main = tester.getRect(find.widgetWithText(FilledButton, 'Download'));
+    expect(main.right, lessThan(skip.left));
+    expect(main.center.dy, skip.center.dy);
   });
 
   for (final width in [650.0, 800.0, 1250.0]) {
@@ -232,8 +224,8 @@ void main() {
   }, skip: windowsOnly != null);
 
   group('a failed install', () {
-    AppState failing() => AppState(
-      initial: LibraryData(
+    AppState failing() => stateWith(
+      data: LibraryData(
         projects: [
           fixtureProject(
             'tunebox',
@@ -242,11 +234,6 @@ void main() {
             downloaded: 'v2',
           ),
         ],
-      ),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {Host.github: FakeHost({})},
-        clock: () => fixedNow,
-        window: s.window,
       ),
       installs: InstallService(
         os: 'windows',
@@ -285,15 +272,16 @@ void main() {
       final state = failing();
       await pumpApp(tester, _desktop, state: state);
       await fail(tester, state);
-      await tapNav(tester, 'Notifications');
+      await tapNav(tester, 'Updates');
       expect(find.textContaining('Needs attention'), findsOneWidget);
       expect(find.textContaining(RegExp(r'^Ready\s+\d')), findsNothing);
       expect(find.text('Install failed'), findsWidgets);
 
       await tester.tap(find.widgetWithText(OutlinedButton, 'Show details'));
       await settle(tester);
-      expect(find.text('Try again'), findsOneWidget);
-      await tester.tap(find.widgetWithText(FilledButton, 'Close'));
+      // The way forward is the main button.
+      expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
+      await tester.tap(find.widgetWithText(OutlinedButton, 'Close'));
       await settle(tester);
       expect(
         state.installs.of('github:acme/tunebox')?.status,
@@ -366,6 +354,7 @@ void main() {
     await pumpApp(tester, _desktop);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.tap(card('tunebox'));
+    await tester.pump();
     await tester.tap(card('agentdeck'));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await settle(tester);
@@ -383,11 +372,26 @@ void main() {
     expect(find.textContaining('2 selected'), findsNothing);
   });
 
-  test('a folder with a failing project still says it was checked', () async {
-    final state = _adder();
-    await state.addLinks('github.com/acme/one');
-    expect(state.askedAt('github:acme/one'), isNotNull);
-  });
+  test(
+    'projects with a failing one among them still say when they were checked',
+    () async {
+      final state = stateWith(
+        host: FakeHost(
+          {
+            'one': repoInfo([rel('v1', const Duration(days: 3))]),
+          },
+          fail: const {'two': HostError(HostErrorKind.notFound, 'gone')},
+        ),
+        data: LibraryData(
+          projects: [fixtureProject('one'), fixtureProject('two')],
+        ),
+      );
+      expect(checkedTime(state, state.projects), isNull);
+      await state.checkSome([for (final p in state.projects) p.id]);
+      expect(state.byId('github:acme/two')!.state, ProjectState.error);
+      expect(checkedTime(state, state.projects), fixedNow);
+    },
+  );
 
   test('a group that cannot be listed says why as a sentence', () async {
     final report = await _adder().addLinks('github.com/nobody');
@@ -396,8 +400,9 @@ void main() {
 
   test('quitting removes a half-finished download', () async {
     final dir = Directory.systemTemp.createTempSync('quit');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final body = StreamController<List<int>>();
+    addTearDown(body.close);
     final downloads = DownloadService(newClient: () => _Closing(body));
     final file = p.join(dir.path, 'app.exe');
     downloads.start(
@@ -412,10 +417,10 @@ void main() {
       previousFile: null,
     );
     body.add([1, 2, 3]);
-    final part = File('$file.part');
+    final part = File('$file$partSuffix');
     await until(part.existsSync);
 
-    await downloads.discardUnfinished();
+    await downloads.stopForQuit();
 
     expect(part.existsSync(), isFalse);
     expect(downloads.of('a'), isNull);

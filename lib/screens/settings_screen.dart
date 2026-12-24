@@ -1,5 +1,3 @@
-import 'dart:io' show Platform;
-
 import 'package:flutter/material.dart';
 
 import '../models/project.dart';
@@ -13,14 +11,10 @@ import '../widgets/accounts.dart';
 import '../widgets/app_version.dart';
 import '../widgets/cleanup_dialog.dart';
 import '../widgets/folder_field.dart';
-import '../widgets/project_actions.dart' show setDefaultPlatforms;
+import '../widgets/project_actions.dart' show offerMove, setDefaultPlatforms;
 import '../widgets/setting_rows.dart';
 import '../widgets/status.dart';
 import 'setup_wizard.dart';
-
-/// From this window width the page list sits beside the open page. Below it
-/// the list fills the screen and each page opens on its own.
-const settingsPaneFrom = 840.0;
 
 const _listWidth = 200.0;
 const _maxWidth = 808.0;
@@ -34,8 +28,8 @@ enum SettingsPage {
   downloads('Downloads'),
   notifications('Notifications'),
 
-  /// Android only: Checking, Maturity and the one Downloads row a phone has.
-  updates('Updates');
+  /// Android only: Checking, Wait time and the one Downloads row a phone has.
+  checks('Checks and downloads');
 
   const SettingsPage(this.label);
   final String label;
@@ -45,7 +39,7 @@ enum SettingsPage {
 List<SettingsPage> get settingsPages => isAndroid
     ? const [
         SettingsPage.accounts,
-        SettingsPage.updates,
+        SettingsPage.checks,
         SettingsPage.notifications,
       ]
     : const [
@@ -72,6 +66,8 @@ void openSettingsPage(
   ),
 );
 
+/// The page list beside the open page. Below [UiLayout.tabletWide] the list
+/// fills the screen and each page opens on its own.
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({
     super.key,
@@ -86,7 +82,7 @@ class SettingsScreen extends StatelessWidget {
   /// The app's version, for windows without the sidebar that shows it.
   final bool showVersion;
 
-  /// The page beside the list. Unused below [settingsPaneFrom].
+  /// The page beside the list. Unused below [UiLayout.tabletWide].
   final SettingsPage page;
   final ValueChanged<SettingsPage> onPage;
 
@@ -102,8 +98,8 @@ class SettingsScreen extends StatelessWidget {
           ? null
           : Icon(Icons.chevron_right, color: t.mutedForeground),
       selected: pane && p == page,
-      selectedColor: t.onAccent,
-      selectedTileColor: t.success,
+      selectedColor: t.foreground,
+      selectedTileColor: t.selection,
       hoverColor: t.hover,
       shape: pane
           ? RoundedRectangleBorder(
@@ -112,7 +108,7 @@ class SettingsScreen extends StatelessWidget {
           : null,
       onTap: () => pane ? onPage(p) : openSettingsPage(context, state, p),
     );
-    if (MediaQuery.sizeOf(context).width < settingsPaneFrom) {
+    if (context.layout < UiLayout.tabletWide) {
       return ListView(
         padding: const EdgeInsets.all(UiSpace.lg),
         children: [
@@ -228,7 +224,7 @@ class _PageBody extends StatelessWidget {
             SettingsPage.maturity => _Maturity(state),
             SettingsPage.downloads => _Downloads(state),
             SettingsPage.notifications => _Notifications(state),
-            SettingsPage.updates => Column(
+            SettingsPage.checks => Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: UiSpace.lg,
               children: [_Checking(state), _Maturity(state), _Downloads(state)],
@@ -241,19 +237,21 @@ class _PageBody extends StatelessWidget {
 }
 
 /// Light or dark, above the page list, so it needs no page of its own.
+/// Listens itself: Settings isn't rebuilt when the state changes.
 class _Theme extends StatelessWidget {
   const _Theme(this.state);
 
   final AppState state;
 
   @override
-  Widget build(BuildContext context) {
-    final s = state.settings;
-    return ThemeSwitch(
-      dark: s.darkTheme,
-      onChanged: (dark) => state.updateSettings(s.copyWith(darkTheme: dark)),
-    );
-  }
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: state,
+    builder: (_, _) => ThemeSwitch(
+      dark: state.settings.darkTheme,
+      onChanged: (dark) =>
+          state.updateSettings(state.settings.copyWith(darkTheme: dark)),
+    ),
+  );
 }
 
 class _Accounts extends StatelessWidget {
@@ -305,8 +303,9 @@ class _Accounts extends StatelessWidget {
                     GitHubSource.cli: 'GitHub CLI',
                   },
                   value: s.githubSource,
-                  onChanged: (v) =>
-                      state.updateSettings(s.copyWith(githubSource: v)),
+                  onChanged: (v) => state.updateSettings(
+                    state.settings.copyWith(githubSource: v),
+                  ),
                 ),
               ),
             ],
@@ -336,7 +335,7 @@ class _Checking extends StatelessWidget {
                 'runs.',
             value: s.unmeteredOnly,
             onChanged: (v) =>
-                state.updateSettings(s.copyWith(unmeteredOnly: v)),
+                state.updateSettings(state.settings.copyWith(unmeteredOnly: v)),
           ),
         ...backgroundRows(state),
         SettingRow(
@@ -377,16 +376,17 @@ class _Maturity extends StatelessWidget {
   }
 }
 
-/// Saves [next], then offers to move files the new layout puts elsewhere.
-/// A download folder with a library in it, as one synced from another
+/// Saves [change], then offers to move files the new layout puts elsewhere.
+/// A download folder with a library in it, as one copied from another
 /// device, first asks which library to keep. True when the app switched to
 /// the folder's library.
 Future<bool> changeDownloadLayout(
   BuildContext context,
   AppState state,
-  Settings next,
+  Settings Function(Settings now) change,
 ) async {
-  final theirs = await state.libraryIn(next.downloadFolder);
+  final folder = change(state.settings).downloadFolder;
+  final theirs = await state.libraryIn(folder);
   if (theirs != null) {
     if (!context.mounted) return false;
     final mine = state.projects.length;
@@ -396,12 +396,12 @@ Future<bool> changeDownloadLayout(
         title: const Text('Use the library in this folder?'),
         content: Text(
           'This folder already has a Repo Updater library with '
-          '${_projectCount(theirs)}. Yours has ${_projectCount(mine)}.\n\n'
+          '${plural(theirs, 'project')}. Yours has ${plural(mine, 'project')}.\n\n'
           'Keeping yours replaces the folder\'s library, which is backed up '
           'next to it first.',
         ),
         actions: [
-          TextButton(
+          OutlinedButton(
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
@@ -417,12 +417,10 @@ Future<bool> changeDownloadLayout(
       ),
     );
     if (use == null) return false;
-    if (use) {
-      await state.useLibraryIn(next.downloadFolder);
-      return true;
-    }
+    if (use) return state.useLibraryIn(folder);
   }
-  await state.updateSettings(next);
+  // Other settings may have changed while this asked.
+  await state.updateSettings(change(state.settings));
   if (context.mounted) await offerMove(context, state);
   return false;
 }
@@ -459,65 +457,72 @@ Future<void> cleanUp(BuildContext context, AppState state) async {
   await offerMove(context, state);
 }
 
-/// Offers to move the [AppState.misplaced] projects' files and apps into
-/// the current layout, then says what stayed and how to retry.
-Future<void> offerMove(BuildContext context, AppState state) async {
-  final count = state.misplaced.length;
-  if (count == 0) return;
-  final where = state.settings.groupByFolder
-      ? '<download folder>/<library folder>/<project>'
-      : '<download folder>/<project>';
-  final move = await showDialog<bool>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Move downloaded files?'),
-      content: Text(
-        '$count ${count == 1 ? 'project has' : 'projects have'} files or '
-        'apps in the old layout. Move them to $where?\n\n'
-        "Installed portable apps move too. One that's running stays.",
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext, false),
-          child: const Text('Leave them'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(dialogContext, true),
-          child: const Text('Move files'),
-        ),
-      ],
-    ),
-  );
-  if (move != true) return;
-  final (:held, :blocked) = await state.moveDownloads();
-  if ((held == 0 && blocked == 0) || !context.mounted) return;
-  await showDialog<void>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text("Some things didn't move"),
-      content: Text(
-        [
-          if (held > 0)
-            '${_projectCount(held)} kept files where they were, likely '
-                'because a program has them open. Close it, then open Clean '
-                'up to try again.',
-          if (blocked > 0)
-            '$blocked ${blocked == 1 ? 'app stayed' : 'apps stayed'} because '
-                'an older copy is already in the new place. Clean up can '
-                'clear it and then offers this move again.',
-        ].join('\n\n'),
-      ),
-      actions: [
-        FilledButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('OK'),
-        ),
-      ],
+// Rows setup shows too.
+
+/// [onAdopted] runs when the app switched to a library in the picked folder.
+Widget downloadFolderRow(
+  BuildContext context,
+  AppState state, {
+  VoidCallback? onAdopted,
+}) {
+  final s = state.settings;
+  return SettingRow(
+    label: 'Download folder',
+    note: s.groupByFolder
+        ? 'Projects save to <library folder>/<project> inside this '
+              'one.'
+        : 'Each project gets its own folder inside this one.',
+    stacked: true,
+    control: FolderField(
+      value: s.downloadFolder,
+      hint: state.defaultDownloadRoot,
+      onChanged: (f) async {
+        final adopted = await changeDownloadLayout(
+          context,
+          state,
+          (now) => now.copyWith(downloadFolder: f),
+        );
+        if (adopted) onAdopted?.call();
+      },
     ),
   );
 }
 
-String _projectCount(int n) => '$n ${n == 1 ? 'project' : 'projects'}';
+Widget groupDownloadsRow(BuildContext context, AppState state) {
+  final s = state.settings;
+  return SettingSwitch(
+    label: 'Group downloads by library folder',
+    note: 'Files already downloaded can move to match.',
+    value: s.groupByFolder,
+    onChanged: (v) => changeDownloadLayout(
+      context,
+      state,
+      (now) => now.copyWith(groupByFolder: v),
+    ),
+  );
+}
+
+Widget platformsRow(BuildContext context, AppState state) => SettingRow(
+  label: 'Platforms to download',
+  note:
+      'Saves the best file for each one, for example an APK to copy '
+      'to a phone. Only files for this device can be installed.',
+  stacked: true,
+  control: PlatformChecks(
+    chosen: state.defaultPlatforms,
+    onChanged: (next) => setDefaultPlatforms(context, state, next),
+  ),
+);
+
+Widget desktopShortcutRow(AppState state) => SettingSwitch(
+  label: 'Desktop shortcut for portable apps',
+  note:
+      'Used for new installs. The install window can still change '
+      'it for one app.',
+  value: state.settings.desktopShortcut,
+  onChanged: (v) =>
+      state.updateSettings(state.settings.copyWith(desktopShortcut: v)),
+);
 
 class _Downloads extends StatelessWidget {
   const _Downloads(this.state);
@@ -532,53 +537,31 @@ class _Downloads extends StatelessWidget {
         // Android's picker gives no file path to save to, and an APK needs
         // none of the desktop file handling below.
         if (!isAndroid) ...[
-          SettingRow(
-            label: 'Download folder',
-            note: s.groupByFolder
-                ? 'Projects save to <library folder>/<project> inside this '
-                      'one.'
-                : 'Each project gets its own folder inside this one.',
-            stacked: true,
-            control: FolderField(
-              value: s.downloadFolder,
-              hint: state.defaultDownloadRoot,
-              onChanged: (f) => changeDownloadLayout(
-                context,
-                state,
-                s.copyWith(downloadFolder: f),
-              ),
-            ),
-          ),
-          SettingSwitch(
-            label: 'Group downloads by library folder',
-            note: 'Files already downloaded can move to match.',
-            value: s.groupByFolder,
-            onChanged: (v) => changeDownloadLayout(
-              context,
-              state,
-              s.copyWith(groupByFolder: v),
-            ),
-          ),
+          downloadFolderRow(context, state),
+          groupDownloadsRow(context, state),
           SettingRow(
             label: 'Downloads at once',
             control: SettingChoice<int>(
               options: {for (final n in _concurrent) n: '$n'},
               value: s.maxDownloads,
-              onChanged: (n) =>
-                  state.updateSettings(s.copyWith(maxDownloads: n)),
+              onChanged: (n) => state.updateSettings(
+                state.settings.copyWith(maxDownloads: n),
+              ),
             ),
           ),
           SettingRow(
-            label: 'Platforms to download',
+            label: 'Old releases',
             note:
-                'Saves the best file for each one, for example an APK to copy '
-                'to a phone. Only files for this device can be installed.',
-            stacked: true,
-            control: PlatformChecks(
-              chosen: state.defaultPlatforms,
-              onChanged: (next) => setDefaultPlatforms(context, state, next),
+                'What happens to a download once a newer one is in. A project '
+                'can have its own choice in its Settings tab.',
+            control: SettingChoice<OldReleases>(
+              options: {for (final o in OldReleases.values) o: o.label},
+              value: s.oldReleases,
+              onChanged: (o) =>
+                  state.updateSettings(state.settings.copyWith(oldReleases: o)),
             ),
           ),
+          platformsRow(context, state),
           SettingRow(
             label: 'Clean up',
             note:
@@ -596,21 +579,14 @@ class _Downloads extends StatelessWidget {
               : 'Delete archives after installing',
           note: isAndroid
               ? 'Frees the space once the app is installed.'
-              : "Removes a portable app's zip once it is unpacked.",
+              : "Removes a portable app's zip once it is unpacked, unless the "
+                    'project keeps old releases.',
           value: s.deleteAfterInstall,
-          onChanged: (v) =>
-              state.updateSettings(s.copyWith(deleteAfterInstall: v)),
-        ),
-        if (!isAndroid)
-          SettingSwitch(
-            label: 'Desktop shortcut for portable apps',
-            note:
-                'Used for new installs. The install window can still change '
-                'it for one app.',
-            value: s.desktopShortcut,
-            onChanged: (v) =>
-                state.updateSettings(s.copyWith(desktopShortcut: v)),
+          onChanged: (v) => state.updateSettings(
+            state.settings.copyWith(deleteAfterInstall: v),
           ),
+        ),
+        if (!isAndroid) desktopShortcutRow(state),
       ],
     );
     return Column(
@@ -623,14 +599,14 @@ class _Downloads extends StatelessWidget {
             SettingSwitch(
               label: 'Install updates automatically',
               note: s.autoInstall
-                  ? 'Runs for projects with Auto-install on in their menu.'
+                  ? 'Runs for projects with Auto-install on.'
                   : 'Every update waits for you to press Install.',
               value: s.autoInstall,
               onChanged: (v) =>
-                  state.updateSettings(s.copyWith(autoInstall: v)),
+                  state.updateSettings(state.settings.copyWith(autoInstall: v)),
             ),
             for (final m in AutoMethod.on(
-              isAndroid ? 'android' : currentTarget().os,
+              isAndroid ? Os.android : currentTarget().os,
             ))
               SettingSwitch(
                 label: m.label,
@@ -639,9 +615,9 @@ class _Downloads extends StatelessWidget {
                 value: s.autoInstalls(m),
                 onChanged: s.autoInstall
                     ? (on) => state.updateSettings(
-                        s.copyWith(
+                        state.settings.copyWith(
                           autoInstallOff: [
-                            for (final o in s.autoInstallOff)
+                            for (final o in state.settings.autoInstallOff)
                               if (o != m) o,
                             if (!on) m,
                           ],
@@ -680,8 +656,9 @@ class _Notifications extends StatelessWidget {
                   : 'Sent while Repo Updater is open. Releases still waiting '
                         'never notify.',
               value: on,
-              onChanged: (v) =>
-                  state.updateSettings(s.copyWith(notificationsOn: v)),
+              onChanged: (v) => state.updateSettings(
+                state.settings.copyWith(notificationsOn: v),
+              ),
             ),
           ],
         ),
@@ -689,6 +666,21 @@ class _Notifications extends StatelessWidget {
     );
   }
 }
+
+/// Where [os] lets notifications be turned on. Null on Linux, where that
+/// differs per desktop.
+String? enableNotificationsSteps(String os) => switch (os) {
+  Os.macos =>
+    'Open System Settings, then Notifications, then Repo Updater, and turn on '
+        'Allow notifications.',
+  Os.windows =>
+    'Open Settings, then System, then Notifications. Turn on Notifications, '
+        'and Repo Updater in the list.',
+  Os.android =>
+    'Open Settings, then Apps, then Repo Updater, then Notifications, and '
+        'turn them on.',
+  _ => null,
+};
 
 /// Says the system blocks notifications, and how to allow them.
 class _BlockedBanner extends StatelessWidget {
@@ -710,31 +702,24 @@ class _BlockedBanner extends StatelessWidget {
               onPressed: state.allowNotifications,
               child: const Text('Allow notifications'),
             ),
-          TextButton(
-            onPressed: () => showDialog<void>(
-              context: context,
-              builder: (context) => AlertDialog(
-                title: const Text('Turn on notifications'),
-                content: Text(
-                  Platform.isMacOS
-                      ? 'Open System Settings, then Notifications, then Repo '
-                            'Updater, and turn on Allow notifications.'
-                      : Platform.isWindows
-                      ? 'Open Settings, then System, then Notifications. Turn '
-                            'on Notifications, and Repo Updater in the list.'
-                      : 'Open Settings, then Apps, then Repo Updater, then '
-                            'Notifications, and turn them on.',
+          if (enableNotificationsSteps(currentTarget().os) case final steps?)
+            TextButton(
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Turn on notifications'),
+                  content: Text(steps),
+                  actions: [
+                    FilledButton(
+                      autofocus: true,
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('Close'),
+                    ),
+                  ],
                 ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Close'),
-                  ),
-                ],
               ),
+              child: const Text('How to enable'),
             ),
-            child: const Text('How to enable'),
-          ),
         ],
       ),
     );

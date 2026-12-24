@@ -11,7 +11,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
   final controlShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.circular(UiRadius.control),
   );
-  const controlSize = Size(0, 44);
+  const controlSize = Size(0, UiSize.control);
   return ThemeData(
     brightness: brightness,
     fontFamily: UiFont.sans,
@@ -30,18 +30,14 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: t.background,
-      indicatorColor: t.success,
-      selectedIconTheme: IconThemeData(color: t.onAccent),
+      indicatorColor: t.selection,
+      selectedIconTheme: IconThemeData(color: t.foreground),
       unselectedIconTheme: IconThemeData(color: t.mutedForeground),
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: t.background,
-      indicatorColor: t.success,
-      iconTheme: WidgetStateProperty.resolveWith(
-        (s) => IconThemeData(
-          color: s.contains(WidgetState.selected) ? t.onAccent : t.foreground,
-        ),
-      ),
+      indicatorColor: t.selection,
+      iconTheme: WidgetStatePropertyAll(IconThemeData(color: t.foreground)),
       surfaceTintColor: Colors.transparent,
       elevation: 0,
     ),
@@ -66,6 +62,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         foregroundColor: t.accent,
+        minimumSize: controlSize,
         shape: controlShape,
       ).copyWith(side: _focusRing(t.accent)),
     ),
@@ -84,31 +81,20 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
     ),
     chipTheme: ChipThemeData(
       backgroundColor: t.card,
-      selectedColor: t.success,
+      selectedColor: t.selection,
       showCheckmark: false,
-      side: BorderSide(color: t.outline),
-      shape: controlShape,
-      // Replaces the default chip style outright, so it must name the font.
-      labelStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        fontSize: 14,
-        fontWeight: FontWeight.w500,
-        color: WidgetStateColor.resolveWith(
-          (s) => s.contains(WidgetState.selected) ? t.onAccent : t.foreground,
+      side: WidgetStateBorderSide.resolveWith(
+        (s) => BorderSide(
+          color: s.contains(WidgetState.selected) ? t.foreground : t.outline,
         ),
       ),
+      shape: controlShape,
+      // Replaces the default chip style outright, so it must name the font.
+      labelStyle: t.label,
     ),
     listTileTheme: ListTileThemeData(
-      titleTextStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        fontSize: 14,
-        color: t.foreground,
-      ),
-      subtitleTextStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        fontSize: 13,
-        color: t.mutedForeground,
-      ),
+      titleTextStyle: t.body,
+      subtitleTextStyle: t.caption,
     ),
     checkboxTheme: CheckboxThemeData(
       fillColor: WidgetStateProperty.resolveWith(
@@ -144,11 +130,11 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
       border: border,
       enabledBorder: border,
       focusedBorder: border.copyWith(
-        borderSide: BorderSide(color: t.accent, width: 2),
+        borderSide: BorderSide(color: t.accent, width: UiSize.thickLine),
       ),
       errorBorder: border.copyWith(borderSide: BorderSide(color: t.error)),
       focusedErrorBorder: border.copyWith(
-        borderSide: BorderSide(color: t.error, width: 2),
+        borderSide: BorderSide(color: t.error, width: UiSize.thickLine),
       ),
       errorStyle: TextStyle(color: t.error),
       hintStyle: TextStyle(color: t.mutedForeground),
@@ -156,7 +142,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
     tabBarTheme: TabBarThemeData(
       labelColor: t.foreground,
       unselectedLabelColor: t.mutedForeground,
-      indicatorColor: t.success,
+      indicatorColor: t.foreground,
       dividerColor: t.border,
     ),
     tooltipTheme: TooltipThemeData(
@@ -166,11 +152,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
         border: Border.all(color: t.outline),
         borderRadius: BorderRadius.circular(UiRadius.control),
       ),
-      textStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        color: t.foreground,
-        fontSize: 13,
-      ),
+      textStyle: t.caption.copyWith(color: t.foreground),
     ),
     menuTheme: MenuThemeData(
       style: MenuStyle(
@@ -181,12 +163,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
       ),
     ),
     dialogTheme: DialogThemeData(
-      titleTextStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        fontSize: 18,
-        fontWeight: FontWeight.w700,
-        color: t.foreground,
-      ),
+      titleTextStyle: t.pageTitle,
       backgroundColor: t.card,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
@@ -197,11 +174,7 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       backgroundColor: t.foreground,
-      contentTextStyle: TextStyle(
-        fontFamily: UiFont.sans,
-        fontSize: 14,
-        color: t.background,
-      ),
+      contentTextStyle: t.body.copyWith(color: t.background),
     ),
     textSelectionTheme: TextSelectionThemeData(cursorColor: t.accent),
     extensions: [t],
@@ -212,29 +185,31 @@ ThemeData buildTheme(UiTokens t, Brightness brightness) {
 WidgetStateProperty<BorderSide?> _focusRing(Color ring, {BorderSide? rest}) =>
     WidgetStateProperty.resolveWith(
       (s) => s.contains(WidgetState.focused)
-          ? BorderSide(color: ring, width: 2)
+          ? BorderSide(color: ring, width: UiSize.thickLine)
           : rest,
     );
 
 /// Built from the tokens, so a widget with no theme of its own here still
 /// draws in the app's colours.
 ColorScheme _colorScheme(UiTokens t, Brightness brightness) {
-  Color tint(Color c) => Color.alphaBlend(c.withValues(alpha: 0.16), t.card);
-  final light = brightness == Brightness.light;
+  final picked = Color.alphaBlend(t.selection, t.card);
   return ColorScheme(
     brightness: brightness,
     primary: t.accent,
     onPrimary: t.onAccent,
-    primaryContainer: tint(t.accent),
+    primaryContainer: Color.alphaBlend(
+      t.accent.withValues(alpha: 0.16),
+      t.card,
+    ),
     onPrimaryContainer: t.foreground,
-    secondary: t.success,
-    onSecondary: t.onAccent,
-    secondaryContainer: tint(t.success),
+    // What Material fills in when something is picked.
+    secondary: t.foreground,
+    onSecondary: t.background,
+    secondaryContainer: picked,
     onSecondaryContainer: t.foreground,
-    // The time picker's AM and PM.
-    tertiary: t.success,
-    onTertiary: t.onAccent,
-    tertiaryContainer: tint(t.success),
+    tertiary: t.foreground,
+    onTertiary: t.background,
+    tertiaryContainer: picked,
     onTertiaryContainer: t.foreground,
     error: t.error,
     onError: t.onAccent,
@@ -251,7 +226,10 @@ ColorScheme _colorScheme(UiTokens t, Brightness brightness) {
     surfaceTint: Colors.transparent,
     inverseSurface: t.foreground,
     onInverseSurface: t.background,
-    // A message's button sits on the inverse of the page.
-    inversePrimary: light ? const Color(0xFFF08A6C) : const Color(0xFFA1462C),
+    // A message sits on the inverse of the page, so its button takes the other
+    // theme's accent.
+    inversePrimary: brightness == Brightness.light
+        ? UiTokens.oled.accent
+        : UiTokens.light.accent,
   );
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show PathMetric;
 
 import 'package:flutter/foundation.dart';
@@ -9,7 +10,7 @@ import '../services/device.dart';
 import '../services/downloads.dart';
 import '../services/installer.dart';
 import '../theme/ui_tokens.dart';
-import 'install_sheet.dart';
+import 'install_dialog.dart';
 import 'menu_button.dart';
 import 'project_actions.dart';
 
@@ -52,8 +53,6 @@ Path progressPath(Rect r, double radius) {
 }
 
 /// A line that travels along a rounded border, as [progressPath] draws it.
-/// Takes its [color] from the caller, so install can run the same animation
-/// in its own color.
 class ProgressBorder extends StatelessWidget {
   const ProgressBorder({
     super.key,
@@ -172,7 +171,7 @@ class _PulseBorderState extends State<PulseBorder>
         ..stop()
         ..value = 1;
     } else if (!_pulse.isAnimating) {
-      _pulse.repeat(reverse: true);
+      unawaited(_pulse.repeat(reverse: true));
     }
   }
 
@@ -209,12 +208,17 @@ class DownloadFrame extends StatefulWidget {
     required this.project,
     required this.radius,
     required this.alignment,
+    this.selecting = false,
     required this.child,
   });
 
   final AppState state;
   final Project project;
   final double radius;
+
+  /// In select mode a click anywhere picks the project, so only the progress
+  /// shows.
+  final bool selecting;
 
   /// Where the controls sit.
   final Alignment alignment;
@@ -263,7 +267,7 @@ class _DownloadFrameState extends State<DownloadFrame> {
                       progress: job.progress,
                       color: job.status == DownloadStatus.paused
                           ? t.mutedForeground
-                          : t.success,
+                          : t.foreground,
                       track: t.border,
                       radius: widget.radius,
                       determinate: job.determinate,
@@ -275,7 +279,8 @@ class _DownloadFrameState extends State<DownloadFrame> {
                   ? failed
                   : PulseBorder(color: t.foreground, radius: widget.radius),
             ),
-          if (job != null || install?.status == InstallStatus.failed || offer)
+          if (!widget.selecting &&
+              (job != null || install?.status == InstallStatus.failed || offer))
             Positioned.fill(
               child: Align(
                 alignment: widget.alignment,
@@ -337,7 +342,7 @@ class _DownloadFrameState extends State<DownloadFrame> {
     _Action(
       Icons.refresh,
       'Retry',
-      () => showInstallSheet(context, widget.state, widget.project),
+      () => showInstallDialog(context, widget.state, widget.project),
     ),
     _Action(
       Icons.close,
@@ -398,7 +403,7 @@ class DownloadPanel extends StatelessWidget {
         if (failed)
           Text(
             job.error ?? 'Download failed.',
-            style: TextStyle(color: t.error, fontSize: 13),
+            style: t.caption.copyWith(color: t.error),
           )
         else if (job.determinate)
           ValueListenableBuilder(
@@ -409,13 +414,7 @@ class DownloadPanel extends StatelessWidget {
                 spacing: UiSpace.sm,
                 children: [
                   Expanded(child: LinearProgressIndicator(value: done)),
-                  Text(
-                    '${(done * 100).floor()}%',
-                    style: const TextStyle(
-                      fontFamily: UiFont.mono,
-                      fontSize: 13,
-                    ),
-                  ),
+                  Text('${(done * 100).floor()}%', style: t.monoSmall),
                 ],
               );
             },
@@ -473,7 +472,7 @@ class _Action extends StatelessWidget {
   @override
   Widget build(BuildContext context) => IconButton(
     tooltip: label,
-    icon: Icon(icon, size: 18),
+    icon: Icon(icon, size: UiSize.icon),
     // A finger needs the full size; a pointer is fine with less.
     visualDensity: isAndroid ? null : VisualDensity.compact,
     onPressed: onPressed,
@@ -487,20 +486,11 @@ class _Percent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = context.ui;
     return ValueListenableBuilder(
       valueListenable: progress,
       builder: (context, value, _) => Padding(
         padding: const EdgeInsets.symmetric(horizontal: UiSpace.xs),
-        child: Text(
-          '${(value * 100).floor()}%',
-          style: TextStyle(
-            fontFamily: UiFont.mono,
-            fontSize: 13,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            color: t.foreground,
-          ),
-        ),
+        child: Text('${(value * 100).floor()}%', style: context.ui.monoSmall),
       ),
     );
   }
@@ -522,7 +512,7 @@ class _Reason extends StatelessWidget {
           text,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 13, color: context.ui.error),
+          style: context.ui.caption.copyWith(color: context.ui.error),
         ),
       ),
     ),

@@ -45,11 +45,13 @@ class _FileChooserState extends State<_FileChooser> {
       enabled: asset.url.isNotEmpty,
       title: Text(
         asset.fileName,
-        style: const TextStyle(fontFamily: UiFont.mono, fontSize: 13),
+        style: t.monoSmall.copyWith(
+          color: asset.url.isEmpty ? Theme.of(context).disabledColor : null,
+        ),
       ),
       subtitle: assetFacts(asset).isEmpty ? null : Text(assetFacts(asset)),
       secondary: identical(asset, widget.pick.recommended)
-          ? StatusChip('Recommended', t.success)
+          ? StatusChip('Recommended', t.foreground)
           : null,
     );
   }
@@ -76,7 +78,7 @@ class _FileChooserState extends State<_FileChooser> {
     return AlertDialog(
       title: Text('Choose a file for ${widget.project.name}'),
       content: SizedBox(
-        width: 520,
+        width: UiSize.dialogWide,
         child: SingleChildScrollView(
           child: RadioGroup<Asset>(
             groupValue: _selected,
@@ -87,7 +89,7 @@ class _FileChooserState extends State<_FileChooser> {
                 if (widget.note case final note?)
                   Padding(
                     padding: const EdgeInsets.only(bottom: UiSpace.sm),
-                    child: Text(note, style: TextStyle(color: t.success)),
+                    child: Text(note, style: TextStyle(color: t.accent)),
                   ),
                 Text(
                   '${os == device ? 'Several files fit this device.' : 'Several $label files fit.'} '
@@ -113,6 +115,8 @@ class _FileChooserState extends State<_FileChooser> {
           child: const Text('Cancel'),
         ),
         FilledButton(
+          // One the app opened by itself must not take a stray Enter.
+          autofocus: widget.note == null,
           onPressed: _selected == null || _selected!.url.isEmpty
               ? null
               : () => Navigator.pop(context, _selected),

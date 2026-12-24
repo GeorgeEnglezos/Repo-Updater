@@ -19,7 +19,7 @@ class MenuOpener extends InheritedWidget {
 }
 
 /// How wide and tall a [MoreButton] is. Content beside it keeps this clear.
-double moreSize() => isAndroid ? 44 : 36;
+double moreSize() => isAndroid ? UiSize.control : UiSize.iconButton;
 
 /// The three dots that open a project's or folder's menu. Draws nothing
 /// where there is no menu.
@@ -40,7 +40,7 @@ class MoreButton extends StatelessWidget {
       child: IconButton(
         tooltip: 'More actions for $name',
         padding: EdgeInsets.zero,
-        iconSize: 18,
+        iconSize: UiSize.icon,
         color: color ?? context.ui.mutedForeground,
         icon: const Icon(Icons.more_vert),
         onPressed: () => opener.open(context),
@@ -64,11 +64,6 @@ Offset menuSpot(BuildContext button, BuildContext anchor) {
 class MenuFocus extends StatefulWidget {
   const MenuFocus({super.key});
 
-  static int _open = 0;
-
-  /// Whether a menu is up, so Escape is its to answer.
-  static bool get anyOpen => _open > 0;
-
   @override
   State<MenuFocus> createState() => _MenuFocusState();
 }
@@ -77,19 +72,12 @@ class _MenuFocusState extends State<MenuFocus> {
   @override
   void initState() {
     super.initState();
-    MenuFocus._open++;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       FocusTraversalGroup.maybeOf(context)
           ?.findFirstFocus(FocusScope.of(context), ignoreCurrentFocus: true)
           ?.requestFocus();
     });
-  }
-
-  @override
-  void dispose() {
-    MenuFocus._open--;
-    super.dispose();
   }
 
   @override

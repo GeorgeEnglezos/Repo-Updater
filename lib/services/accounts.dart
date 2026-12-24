@@ -80,8 +80,9 @@ class AccountStore {
   }
 }
 
-/// Who the app is signed in as on each host. Nothing here throws: what goes
-/// wrong comes back as a message or goes to [onProblem].
+/// Who the app is signed in as on each host. Nothing here throws for a host
+/// that has a sign-in: what goes wrong comes back as a message or goes to
+/// [onProblem].
 class Accounts extends ChangeNotifier {
   Accounts({
     this.store,

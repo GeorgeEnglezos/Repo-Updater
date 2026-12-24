@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds release Android APK + the desktop target for the OS running this script.
 # Flutter can't cross-compile desktop apps, so each OS builds its own.
-# Linux also needs libsecret-1-dev and libjsoncpp-dev for token storage.
+# README.md, under Building from source, lists what has to be installed first.
 set -e
 cd "$(dirname "$0")"
 

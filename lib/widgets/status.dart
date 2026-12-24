@@ -8,8 +8,18 @@ import '../services/hosts.dart';
 import '../services/installer.dart';
 import '../services/maturity.dart';
 import '../services/settings.dart';
-import '../services/status_box.dart' show waitLabel;
+import '../services/status_box.dart' show noReleasesYet;
 import '../theme/ui_tokens.dart';
+
+const _ready = 'Ready to install';
+const _installed = 'Installed';
+const _update = 'Update';
+
+/// Whether a grid card's corner icon already says [status].
+bool cornerSays((String, Color) status) =>
+    status.$1 == _ready ||
+    status.$1 == _installed ||
+    status.$1.startsWith(_update);
 
 /// The status of [p] as [state] has it now.
 (String, Color) statusFor(
@@ -30,7 +40,8 @@ import '../theme/ui_tokens.dart';
 );
 
 /// The status to show. A download comes first, then a failed last check:
-/// offline or rate limited keeps the old data but must not look current.
+/// one with no answer from the host keeps the old data but must not look
+/// current.
 (String, Color) displayStatus(
   Project p,
   HostError? error,
@@ -45,9 +56,10 @@ import '../theme/ui_tokens.dart';
   final busy = downloadStatus(download, t) ?? installStatus(install, t);
   if (busy != null) return busy;
   if (missing) return ('App not found', t.warning);
-  if (ready) return ('Ready to install', t.success);
+  if (ready) return (_ready, t.accent);
   return switch (error?.kind) {
     HostErrorKind.network => ('Not checked: offline', t.warning),
+    HostErrorKind.outage => ('Not checked: host down', t.warning),
     HostErrorKind.rateLimited => ('Not checked: rate limited', t.warning),
     _ => statusOf(p, t, now: now, window: window),
   };
@@ -57,8 +69,8 @@ import '../theme/ui_tokens.dart';
 (String, Color)? downloadStatus(Download? download, UiTokens t) =>
     switch (download?.status) {
       null => null,
-      DownloadStatus.queued => ('Queued', t.mutedForeground),
-      DownloadStatus.running => ('Downloading', t.success),
+      DownloadStatus.queued => ('Queued to download', t.mutedForeground),
+      DownloadStatus.running => ('Downloading', t.foreground),
       DownloadStatus.paused => ('Download paused', t.mutedForeground),
       DownloadStatus.failed => ('Download failed', t.error),
     };
@@ -67,8 +79,9 @@ import '../theme/ui_tokens.dart';
 (String, Color)? installStatus(InstallJob? job, UiTokens t) =>
     switch (job?.status) {
       null || InstallStatus.done => null,
-      InstallStatus.queued => ('Queued', t.mutedForeground),
+      InstallStatus.queued => ('Queued to install', t.mutedForeground),
       InstallStatus.failed => ('Install failed', t.error),
+      _ when job!.restoring => ('Restoring', t.foreground),
       _ => ('Installing', t.foreground),
     };
 
@@ -83,15 +96,14 @@ import '../theme/ui_tokens.dart';
   return switch (p.state) {
     ProjectState.error => ('Check failed', t.error),
     ProjectState.updateAvailable => (
-      p.app != null && release != null ? 'Update ${release.tag}' : 'Update',
-      t.info,
+      p.app != null && release != null ? '$_update ${release.tag}' : _update,
+      t.accent,
     ),
     ProjectState.maturing => (
       waitLabel(
         release == null
             ? Duration.zero
             : maturesIn(release, now: now, window: window),
-        formatShortDuration,
       ),
       t.warning,
     ),
@@ -100,11 +112,14 @@ import '../theme/ui_tokens.dart';
     ProjectState.noReleases =>
       release?.isPrerelease ?? false
           ? ('Only pre-releases', t.mutedForeground)
-          : ('No releases', t.mutedForeground),
-    ProjectState.checking => ('Checking', t.mutedForeground),
-    // Good news, not an action: the accent is for what you click.
-    ProjectState.installed => ('Installed', t.success),
-    ProjectState.upToDate => ('Up to date', t.mutedForeground),
+          : (noReleasesYet, t.mutedForeground),
+    // Turning checks back on asks again about a release already known.
+    ProjectState.checking => (
+      release == null ? 'Not checked yet' : 'Checking',
+      t.mutedForeground,
+    ),
+    ProjectState.installed => (_installed, t.success),
+    ProjectState.upToDate => ('Up to date', t.success),
   };
 }
 
@@ -119,8 +134,7 @@ String checkedLabel(BuildContext context, AppState state, {List<Project>? of}) {
   final failed = of != null
       ? switch (errors) {
           0 => '',
-          1 => ', 1 error',
-          _ => ', $errors errors',
+          _ => ', ${plural(errors, 'error')}',
         }
       : report == null || report.errors.isEmpty
       ? ''
@@ -158,18 +172,18 @@ String pausedLabel(BuildContext context, DateTime? until) {
   return 'Automatic checks and updates are paused until $time.';
 }
 
-/// A bordered line of text with one action.
+/// A bordered line of text, with one action where there is one to offer.
 class InfoBanner extends StatelessWidget {
   const InfoBanner({
     super.key,
     required this.text,
     required this.color,
-    required this.action,
+    this.action,
   });
 
   final String text;
   final Color color;
-  final Widget action;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -189,7 +203,7 @@ class InfoBanner extends StatelessWidget {
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           Text(text, style: TextStyle(color: t.foreground)),
-          action,
+          ?action,
         ],
       ),
     );
@@ -224,7 +238,11 @@ class StarCount extends StatelessWidget {
           // Digits sit above the middle of their line, so lift the star to match.
           Transform.translate(
             offset: const Offset(0, -1),
-            child: Icon(Icons.star, size: 16, color: context.ui.star),
+            child: Icon(
+              Icons.star,
+              size: UiSize.iconSmall,
+              color: context.ui.star,
+            ),
           ),
         ],
       ),
@@ -240,10 +258,14 @@ class StatusChip extends StatelessWidget {
     super.key,
     this.maxLines = 1,
     this.icon,
+    this.on,
   });
 
   final String label;
   final Color color;
+
+  /// The surface it sits on, when that is not a card.
+  final Color? on;
   final int maxLines;
 
   /// Shown after the label, in its color.
@@ -251,15 +273,21 @@ class StatusChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final t = context.ui;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: color.withValues(alpha: chipTint),
+        // Over the surface's own color, so a picked row doesn't show through and
+        // take contrast from the label.
+        color: Color.alphaBlend(
+          color.withValues(alpha: chipTint),
+          on ?? t.card,
+        ),
         borderRadius: BorderRadius.circular(UiRadius.control),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: UiSpace.sm,
-          vertical: 2,
+          vertical: UiSpace.xxs,
         ),
         child: Text.rich(
           TextSpan(
@@ -270,34 +298,47 @@ class StatusChip extends StatelessWidget {
                   alignment: PlaceholderAlignment.middle,
                   child: Padding(
                     padding: const EdgeInsets.only(left: UiSpace.xs),
-                    child: Icon(icon, size: 14, color: color),
+                    child: Icon(icon, size: UiSize.iconSmall, color: color),
                   ),
                 ),
             ],
           ),
           maxLines: maxLines,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w500,
-            color: color,
-          ),
+          style: t.caption.copyWith(fontWeight: FontWeight.w500, color: color),
         ),
       ),
     );
   }
 }
 
+/// Shown where content could not be loaded.
+class LoadFailed extends StatelessWidget {
+  const LoadFailed(this.message, {super.key, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: UiSpace.md,
+    children: [
+      Text(message, style: TextStyle(color: context.ui.error)),
+      OutlinedButton(onPressed: onRetry, child: const Text('Retry')),
+    ],
+  );
+}
+
 /// The small spinner that stands in for a button's label or icon while it
 /// works.
 class BusySpinner extends StatelessWidget {
-  const BusySpinner({super.key, this.size = 16});
-
-  final double size;
+  const BusySpinner({super.key});
 
   @override
-  Widget build(BuildContext context) => SizedBox.square(
-    dimension: size,
-    child: const CircularProgressIndicator(strokeWidth: 2),
+  Widget build(BuildContext context) => const SizedBox.square(
+    dimension: UiSize.icon,
+    child: CircularProgressIndicator(strokeWidth: 2),
   );
 }

@@ -1,15 +1,11 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
-import 'dart:ui' show IsolateNameServer;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:workmanager/workmanager.dart';
 
@@ -18,8 +14,10 @@ import 'screens/app_shell.dart';
 import 'services/accounts.dart';
 import 'services/app_state.dart';
 import 'services/background.dart';
+import 'services/device.dart';
 import 'services/hosts.dart';
 import 'services/library_store.dart';
+import 'services/library_turn.dart';
 import 'services/self_update.dart';
 import 'services/settings.dart';
 import 'services/system_notifications.dart';
@@ -27,66 +25,35 @@ import 'services/update_checker.dart';
 import 'theme/app_theme.dart';
 import 'theme/ui_tokens.dart';
 
-/// Registered while the app's screens exist, so Android's background task
-/// leaves the checking to them instead of saving over their library.
-const _uiPort = 'repo-updater-ui';
-
-const _androidDownloads = '/storage/emulated/0/Download/repo-updater';
-
 /// Android's periodic task. It runs in its own isolate, with no screens.
 @pragma('vm:entry-point')
 void backgroundCheck() {
   Workmanager().executeTask((_, _) async {
-    if (await _uiRunning()) return true;
-    final notifications = SystemNotifications();
-    final state = await _loadState(notifications, background: true);
-    await notifications.init(state.handleNote);
-    await state.autoCheck();
+    // While the app's screens exist, the checking is theirs.
+    final turn = await LibraryTurn.take();
+    if (turn == null) return true;
+    try {
+      final notifications = SystemNotifications();
+      final state = await _loadState(notifications, turn: turn);
+      await notifications.init(state.handleNote);
+      await state.autoCheck();
+    } on Object catch (e, stack) {
+      // No check without notifications: it would count what it found as told.
+      debugPrint('The background check stopped: $e\n$stack');
+    } finally {
+      turn.end();
+    }
     return true;
   });
 }
 
-/// The name outlives a closed activity, so only an answer counts.
-Future<bool> _uiRunning() async {
-  final ui = IsolateNameServer.lookupPortByName(_uiPort);
-  if (ui == null) return false;
-  final reply = ReceivePort();
-  ui.send(reply.sendPort);
-  try {
-    await reply.first.timeout(const Duration(seconds: 2));
-    return true;
-  } on TimeoutException {
-    return false;
-  } finally {
-    reply.close();
-  }
-}
-
 Future<AppState> _loadState(
   SystemNotifications notifications, {
-  bool hasTray = false,
-  bool background = false,
+  LibraryTurn? turn,
   void Function(Settings)? onSettings,
+  bool desktop = false,
 }) async {
-  final dir = await getApplicationSupportDirectory();
-  // Minimal Linux installs have no Documents folder to report.
-  final documents = await getApplicationDocumentsDirectory().catchError(
-    (Object _) => dir,
-    test: (e) => e is MissingPlatformDirectoryException,
-  );
-  final defaultRoot = Platform.isAndroid
-      ? _androidDownloads
-      : p.join(documents.path, 'repo-updater');
-  final legacy = File(p.join(dir.path, LibraryStore.fileName));
-  // Android has no download folder to pick, and its shared Download folder
-  // is no place for the library.
-  final store = Platform.isAndroid
-      ? LibraryStore(legacy)
-      : await LibraryStore.inDownloadFolder(
-          pointer: File(p.join(dir.path, 'library-folder.txt')),
-          legacy: legacy,
-          defaultRoot: defaultRoot,
-        );
+  final library = await findLibrary(turn: turn);
   final client = http.Client();
   late final AppState state;
   state = AppState(
@@ -94,7 +61,7 @@ Future<AppState> _loadState(
     unnotify: notifications.cancelUpdate,
     notificationsAllowed: notifications.allowed,
     // Asked once, in setup; the others show notifications without asking.
-    askNotifications: Platform.isAndroid || Platform.isMacOS
+    askNotifications: isAndroid || Platform.isMacOS
         ? notifications.requestPermission
         : null,
     isMetered: () async => (await Connectivity().checkConnectivity()).contains(
@@ -103,14 +70,16 @@ Future<AppState> _loadState(
     // Signed in like the library's checks, for the higher rate limit.
     fetchSelf: () =>
         state.checkerFor(state.settings).hosts[Host.github]!.fetch(selfRepo),
-    hasTray: hasTray,
-    background: background,
+    background: turn != null,
     onSettings: onSettings,
-    store: store,
+    loginItemOn: desktop ? loginItemOn : null,
+    setLoginItem: desktop ? setLoginItem : null,
+    store: library.store,
+    libraryLost: library.store == null,
     readCliToken: readGhToken,
     accountStore: const AccountStore(),
     checkToken: (host, token) => checkToken(client, host, token),
-    defaultDownloadRoot: defaultRoot,
+    defaultDownloadRoot: library.downloads,
     checkerFor: (s) => UpdateChecker(
       hosts: {
         Host.github: GitHubApi(
@@ -148,8 +117,11 @@ Future<AppState> _loadState(
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Behind the system bars; the screens' SafeAreas keep content clear of them.
-  if (Platform.isAndroid) {
+  if (isAndroid) {
+    // Before the library is read below, or a save by the background check
+    // could be missed and then overwritten.
+    await claimLibrary();
+    // Behind the system bars; the screens' SafeAreas keep content clear of them.
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
   LicenseRegistry.addLicense(() async* {
@@ -160,37 +132,31 @@ Future<void> main(List<String> args) async {
     }
   });
   final desktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
-  DesktopShell? shell;
   if (desktop && !await claimInstance(() => unawaited(showWindow()))) exit(0);
   if (desktop) await windowManager.ensureInitialized();
 
-  final notifications = SystemNotifications();
-  var scheduled = (Duration.zero, false);
-  Future<void> applySettings(Settings s) async {
-    await shell?.applySettings(s);
-    if (!Platform.isAndroid || scheduled == (s.checkEvery, s.unmeteredOnly)) {
-      return;
-    }
-    scheduled = (s.checkEvery, s.unmeteredOnly);
-    await scheduleAndroidChecks(s);
-  }
-
-  final state = await _loadState(
-    notifications,
-    hasTray: desktop,
-    onSettings: (s) => unawaited(applySettings(s).catchError((Object _) {})),
-  );
+  AppState? opened;
   PlatformDispatcher.instance.onError = (error, stack) {
     debugPrint('$error\n$stack');
-    state.report(error);
+    opened?.report();
     return true;
   };
+  final notifications = SystemNotifications();
+  final schedule = AndroidSchedule();
+  final state = opened = await _loadState(
+    notifications,
+    desktop: desktop,
+    onSettings: isAndroid
+        ? (s) => unawaited(schedule.apply(s).catchError((Object _) {}))
+        : null,
+  );
   try {
     await notifications.init(state.handleNote);
   } on Object {
     // Optional: the app works without them, and sending fails quietly.
   }
-  if (desktop) await restoreWindow(state.settings.windowBounds);
+  final hidden = args.contains(hiddenFlag);
+  if (desktop) await restoreWindow(state.settings, hidden: hidden);
   runApp(RepoUpdaterApp(state: state));
   unawaited(state.refreshCliStatus());
   unawaited(state.checkAppUpdate());
@@ -199,33 +165,30 @@ Future<void> main(List<String> args) async {
   }, onError: (Object _) {});
   unawaited(_startNotifications(state, notifications));
   if (desktop) {
-    shell = DesktopShell(state);
     try {
-      await shell.start(hidden: args.contains(hiddenFlag));
+      await DesktopShell(state).start(hidden: hidden);
     } on Object {
       // No tray on this desktop: the window just closes as usual.
       await showWindow();
     }
   }
-  if (Platform.isAndroid) {
-    final port = ReceivePort()
-      ..listen((reply) => (reply as SendPort).send(true));
-    IsolateNameServer.removePortNameMapping(_uiPort);
-    IsolateNameServer.registerPortWithName(port.sendPort, _uiPort);
+  if (isAndroid) {
     try {
       await Workmanager().initialize(backgroundCheck);
-      await applySettings(state.settings);
+      await schedule.apply(state.settings);
     } on Object {
       // Checks still run while the app is open.
     }
   }
+  unawaited(state.mendApps());
+  unawaited(state.clearOrphans());
   unawaited(state.checkDownloads());
   // Catch-up check on launch, only once a full interval has passed.
   if (state.checkIsDue(state.clock())) {
     unawaited(state.autoCheck());
   } else {
     // Background checks leave their downloads for now.
-    if (Platform.isAndroid) unawaited(state.runAutomatic());
+    if (isAndroid) unawaited(state.runAutomatic());
     unawaited(state.checkMissing());
   }
 }

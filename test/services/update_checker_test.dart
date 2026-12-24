@@ -39,7 +39,7 @@ void main() {
         repoInfo([rel('v1.1', const Duration(hours: 2))]),
       );
       expect(r.project.state, ProjectState.maturing);
-      expect(r.waitLeft, const Duration(hours: 22));
+      expect(r.waiting?.tag, 'v1.1');
     },
   );
 
@@ -146,24 +146,20 @@ void main() {
     },
   );
 
-  test('a round stops asking a host that cannot be reached', () async {
+  test('a round stops asking a host that gives no answers', () async {
     // 12 go out together, so a few more leave before the third failure.
     final names = [for (var i = 0; i < 30; i++) 'r$i'];
-    final host = FakeHost(
-      {},
-      fail: {
-        for (final n in names)
-          n: const HostError(HostErrorKind.network, 'down'),
-      },
-    );
-    final results = await checker(
-      host,
-    ).checkAll([for (final n in names) fixtureProject(n)]);
-    expect(host.asked.length, lessThan(20));
-    expect(
-      results.every((r) => r.error?.kind == HostErrorKind.network),
-      isTrue,
-    );
+    for (final kind in [HostErrorKind.network, HostErrorKind.outage]) {
+      final host = FakeHost(
+        {},
+        fail: {for (final n in names) n: HostError(kind, 'down')},
+      );
+      final results = await checker(
+        host,
+      ).checkAll([for (final n in names) fixtureProject(n)]);
+      expect(host.asked.length, lessThan(20));
+      expect(results.every((r) => r.error?.kind == kind), isTrue);
+    }
   });
 
   test('every host error has a plain sentence with a next step', () {
@@ -198,17 +194,16 @@ void main() {
   });
 
   test(
-    'offline keeps the last known state; a missing repo is an error',
+    'no answer keeps the last known state; a missing repo is an error',
     () async {
       final known = fixtureProject('a', state: ProjectState.updateAvailable);
-      final offline = await checker(
-        FakeHost(
-          {},
-          fail: {'a': const HostError(HostErrorKind.network, 'down')},
-        ),
-      ).check(known);
-      expect(offline.project.state, ProjectState.updateAvailable);
-      expect(offline.error?.kind, HostErrorKind.network);
+      for (final kind in [HostErrorKind.network, HostErrorKind.outage]) {
+        final missed = await checker(
+          FakeHost({}, fail: {'a': HostError(kind, 'down')}),
+        ).check(known);
+        expect(missed.project.state, ProjectState.updateAvailable);
+        expect(missed.error?.kind, kind);
+      }
 
       final gone = await checker(FakeHost({})).check(known);
       expect(gone.project.state, ProjectState.error);
@@ -283,7 +278,6 @@ void main() {
       });
 
       test('side releases with odd tags never stand in for the app', () async {
-        // Lichii: tool and tester releases come out after the app's build.
         final r = await runWithFiles(
           auto(),
           repoInfo([

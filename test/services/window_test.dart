@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show Rect;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repo_updater/services/background.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/settings.dart';
+
+import '../fixtures.dart';
 
 void main() {
   const screens = [Rect.fromLTWH(0, 0, 1920, 1040)];
@@ -36,13 +39,50 @@ void main() {
     );
   });
 
+  test('a maximized window survives a save and a load', () {
+    final json = const Settings(windowMaximized: true).toJson();
+    expect(Settings.fromJson(json).windowMaximized, isTrue);
+  });
+
+  group('a window closed maximized', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('window_manager');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    setUp(() {
+      calls.clear();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return call.method.startsWith('is') ? false : null;
+      });
+    });
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    const saved = Settings(windowMaximized: true);
+
+    test('opens maximized', () async {
+      await restoreWindow(saved, hidden: false);
+      expect(calls, contains('maximize'));
+    });
+
+    test('started in the tray, waits until it is first shown', () async {
+      await restoreWindow(saved, hidden: true);
+      expect(calls, isNot(contains('maximize')));
+      await showWindow();
+      expect(calls, contains('maximize'));
+      calls.clear();
+      await showWindow();
+      expect(calls, isNot(contains('maximize')), reason: 'only the first time');
+    });
+  });
+
   test('flush waits for the save under way', () async {
     final dir = Directory.systemTemp.createTempSync('flush');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     final file = File('${dir.path}/library.json');
     final store = LibraryStore(file);
     var done = false;
-    store.save(const LibraryData()).then((_) => done = true);
+    unawaited(store.save(const LibraryData()).then((_) => done = true));
     await store.flush();
     expect(done, isTrue);
     expect(file.existsSync(), isTrue);

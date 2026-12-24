@@ -2,11 +2,20 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 
+import 'downloads.dart' show partSuffix;
 import 'installer.dart' show appFolder, backupFolder;
 import 'library_store.dart';
 
 /// Something in the download folder that no project uses.
 typedef Leftover = ({String path, int bytes, bool folder});
+
+/// Whether [l] is a file that never finished coming in.
+bool isHalfFinished(Leftover l) => !l.folder && l.path.endsWith('.part');
+
+/// Whether [l] is safe to pick without asking. A folder may hold an app's
+/// saves, and a plain `.part` may be one another program is still writing.
+bool pickedAtFirst(Leftover l) =>
+    !l.folder && (!isHalfFinished(l) || l.path.endsWith(partSuffix));
 
 /// Folders an unpacked app keeps beside it, under this app's old names too.
 /// One no project uses is offered whole: it may hold an app and its saves.
@@ -21,9 +30,9 @@ const _appFolders = {
 const _systemFiles = {'desktop.ini', 'thumbs.db'};
 
 /// What under [root] is neither in [keep] nor inside [skip]: old downloads,
-/// and app folders no project uses. Paths in both sets are
-/// [path.canonicalize]d. Links are never followed, and the library, partial
-/// downloads and hidden entries are never offered.
+/// half-finished files, and app folders no project uses. Paths in both sets
+/// are [path.canonicalize]d. Links are never followed, and the library and
+/// hidden entries are never offered.
 Future<List<Leftover>> findLeftovers(
   String root, {
   required Set<String> keep,
@@ -53,7 +62,6 @@ Future<List<Leftover>> findLeftovers(
           await walk(e);
         }
       } else if (e is File &&
-          !name.endsWith('.part') &&
           !(path.equals(dir.path, root) &&
               name.startsWith(LibraryStore.fileName))) {
         try {

@@ -3,8 +3,8 @@ import 'dart:io' show Platform;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:win32_registry/win32_registry.dart';
 
+import 'device.dart';
 import 'notifications.dart';
-import 'settings.dart' show NoteChannel;
 
 const _aumid = 'RepoUpdater.RepoUpdater';
 const _windowsKeys = r'Software\Microsoft\Windows\CurrentVersion';
@@ -49,7 +49,7 @@ String _category(List<NoteAction> actions) =>
     actions.map((a) => a.name).join('-');
 
 /// Reads a tap. The body tap carries no action: a note about one project
-/// opens it, any other opens the inbox. The payload is `projectId|tag`.
+/// opens it, any other opens the Updates page. The payload is `projectId|tag`.
 /// Windows reports a button's arguments as both [actionId] and [payload], so
 /// its buttons put `action|` in front.
 (NoteAction, String?, String?) readTap(String? actionId, String? payload) {
@@ -143,7 +143,7 @@ class SystemNotifications {
   /// False when the system blocks them. Linux has no one place that says,
   /// so it counts as allowed.
   Future<bool> allowed() async {
-    if (Platform.isAndroid) {
+    if (isAndroid) {
       final android = _plugin
           .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin

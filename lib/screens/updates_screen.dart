@@ -7,10 +7,9 @@ import '../services/format.dart';
 import '../services/hosts.dart';
 import '../services/installer.dart';
 import '../services/maturity.dart';
-import '../services/status_box.dart' show waitLabel;
 import '../theme/ui_tokens.dart';
 import '../widgets/check_report.dart';
-import '../widgets/install_sheet.dart';
+import '../widgets/install_dialog.dart';
 import '../widgets/list_frame.dart';
 import '../widgets/menu_button.dart';
 import '../widgets/project_actions.dart' show cardAction;
@@ -18,8 +17,6 @@ import '../widgets/project_card.dart';
 import '../widgets/project_menu.dart';
 import '../widgets/segments.dart';
 import '../widgets/status.dart';
-
-const _stackBelow = 480.0;
 
 /// One project in the inbox, ready to draw as a row or a card.
 class _Entry {
@@ -94,7 +91,8 @@ class UpdatesScreen extends StatelessWidget {
               (p) =>
                   p.state == ProjectState.error ||
                   state.errorFor(p.id) != null ||
-                  state.installFailed(p.id) != null,
+                  state.installFailed(p.id) != null ||
+                  state.asksWhichProgram(p),
             )
             .toList();
 
@@ -105,7 +103,7 @@ class UpdatesScreen extends StatelessWidget {
           detail: '${ownerLine(p)}\n${failed.reason}',
           chip: ('Install failed', t.error),
           action: OutlinedButton(
-            onPressed: () => showInstallSheet(context, state, p),
+            onPressed: () => showInstallDialog(context, state, p),
             child: const Text('Show details'),
           ),
         );
@@ -126,33 +124,51 @@ class UpdatesScreen extends StatelessWidget {
             child: const Text('Retry'),
           ),
         );
+        // The project's own page asks, so this only leads there.
+        _Entry questionEntry(Project p) => _Entry(
+          p,
+          detail:
+              '${ownerLine(p)}\n${programsChanged(p.app!.candidates.length)}',
+          chip: ('Which program is it?', t.accent),
+          action: OutlinedButton(
+            onPressed: () => onOpen(p),
+            child: const Text('Choose program'),
+          ),
+        );
+        bool checkFailed(Project p) =>
+            state.installFailed(p.id) == null &&
+            (p.state == ProjectState.error || state.errorFor(p.id) != null);
         _Entry attentionEntry(Project p) {
           final failed = state.installFailed(p.id);
-          return failed == null ? checkEntry(p) : installEntry(p, failed);
+          if (failed != null) return installEntry(p, failed);
+          return checkFailed(p) ? checkEntry(p) : questionEntry(p);
         }
 
         // A rate limit fails every project the same way; one card each.
         final byMessage = <String, List<Project>>{};
         for (final p in attention) {
-          // A failed install is about one project, so it is never grouped.
-          final key = state.installFailed(p.id) == null
-              ? failure(p)
-              : 'install:${p.id}';
-          (byMessage[key] ??= []).add(p);
+          // The rest is about one project, so it is never grouped.
+          (byMessage[checkFailed(p) ? failure(p) : p.id] ??= []).add(p);
         }
 
-        String versions(Project p) {
+        // A saved library can hold a state without its release. Its row stays,
+        // as the badge counts it.
+        String? versions(Project p) {
+          final release = p.latestRelease;
+          if (release == null) return null;
           final from = p.installedVersion ?? p.seenVersion;
-          final to = p.latestRelease?.tag ?? '';
-          final pre = p.latestRelease?.isPrerelease ?? false;
+          final to = release.tag;
           return '${from == null ? 'New: $to' : '$from to $to'}'
-              '${pre ? ' (pre-release)' : ''}';
+              '${release.isPrerelease ? ' (pre-release)' : ''}';
         }
 
         String readyDetail(Project p) {
           final waiting = state.waitingFor(p.id);
-          return '${ownerLine(p)}, published '
-              '${formatAgo(now.difference(p.latestRelease!.publishedAt))}'
+          final release = p.latestRelease;
+          final published = release == null
+              ? ''
+              : ', published ${formatAgo(now.difference(release.publishedAt))}';
+          return '${ownerLine(p)}$published'
               '${waiting == null ? '' : ', ${waiting.note}'}';
         }
 
@@ -241,19 +257,17 @@ class UpdatesScreen extends StatelessWidget {
                   versions: versions(p),
                   detail: readyDetail(p),
                   // The next step first, as on a phone's card.
-                  action: Wrap(
+                  action: Row(
+                    mainAxisSize: MainAxisSize.min,
                     spacing: UiSpace.sm,
-                    runSpacing: UiSpace.sm,
-                    // A card lines its buttons up on the left; a row keeps
-                    // them at its end.
-                    alignment: state.settings.gridView
-                        ? WrapAlignment.start
-                        : WrapAlignment.end,
                     children: [
-                      ?cardAction(context, state, p),
-                      OutlinedButton(
+                      if (cardAction(context, state, p) case final button?)
+                        Flexible(child: button),
+                      IconButton(
+                        tooltip: 'Skip this release',
+                        style: toggleButtonStyle(context, on: false),
                         onPressed: () => state.markSeen(p.id),
-                        child: const Text('Skip this release'),
+                        icon: const Icon(Icons.close, size: UiSize.icon),
                       ),
                     ],
                   ),
@@ -265,19 +279,18 @@ class UpdatesScreen extends StatelessWidget {
                 for (final p in maturing)
                   _Entry(
                     p,
-                    versions: p.latestRelease!.tag,
-                    chip: (
-                      waitLabel(
-                        maturesIn(p.latestRelease!, now: now, window: window),
-                        formatShortDuration,
+                    versions: p.latestRelease?.tag,
+                    chip: switch (p.latestRelease) {
+                      null => null,
+                      final release => (
+                        waitLabel(maturesIn(release, now: now, window: window)),
+                        t.warning,
                       ),
-                      t.warning,
-                    ),
+                    },
                   ),
               ],
               note:
-                  'Published less than ${window.inHours} '
-                  '${window.inHours == 1 ? 'hour' : 'hours'} ago. They do not '
+                  'Published less than ${formatWait(window)} ago. They do not '
                   'count as updates yet.',
             ),
             group(
@@ -373,9 +386,12 @@ class _Group extends StatelessWidget {
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
             gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 300,
-              // A phone's taller buttons wrap onto two rows.
-              mainAxisExtent: (isAndroid ? 272 : 232) * scale,
+              // A phone's two columns would be too narrow for the buttons.
+              maxCrossAxisExtent: context.layout == UiLayout.phone
+                  ? double.infinity
+                  : UiSize.card,
+              // Android's buttons are taller at any width.
+              mainAxisExtent: (isAndroid ? 224 : 200) * scale,
               crossAxisSpacing: UiSpace.md,
               mainAxisSpacing: UiSpace.md,
             ),
@@ -430,7 +446,7 @@ class _Cluster extends StatelessWidget {
         shape: const Border(),
         collapsedShape: const Border(),
         title: Text(
-          '${tiles.length} projects: $message',
+          '${plural(tiles.length, 'project')}: $message',
           style: TextStyle(fontWeight: FontWeight.w600, color: t.foreground),
         ),
         subtitle: Wrap(
@@ -446,11 +462,7 @@ class _Cluster extends StatelessWidget {
                     ]),
               child: const Text('Retry all'),
             ),
-            if (resets)
-              Text(
-                'Resets in ${formatShortDuration(left)}',
-                style: TextStyle(fontSize: 13, color: t.mutedForeground),
-              ),
+            if (resets) Text('Resets in ${formatWait(left)}', style: t.caption),
             if (connect)
               OutlinedButton(
                 onPressed: onConnect,
@@ -497,11 +509,9 @@ class _Tile extends StatelessWidget {
       e.project.name,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        fontSize: grid ? 16 : null,
-        fontWeight: FontWeight.w600,
-        color: t.foreground,
-      ),
+      style: grid
+          ? t.cardTitle
+          : TextStyle(fontWeight: FontWeight.w600, color: t.foreground),
     );
     final version = versions == null
         ? null
@@ -509,11 +519,7 @@ class _Tile extends StatelessWidget {
             versions,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontFamily: UiFont.mono,
-              fontSize: 14,
-              color: t.foreground,
-            ),
+            style: t.mono,
           );
     final sub = detail == null
         ? null
@@ -521,7 +527,7 @@ class _Tile extends StatelessWidget {
             detail,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13, color: t.mutedForeground),
+            style: t.caption,
           );
     final badge = chip == null
         ? null
@@ -549,7 +555,7 @@ class _Tile extends StatelessWidget {
       return shell(
         RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(UiRadius.card),
-          side: BorderSide(color: selected ? t.success : t.border),
+          side: BorderSide(color: selected ? t.outline : t.border),
         ),
         const EdgeInsets.all(UiSpace.lg),
         Column(
@@ -565,6 +571,8 @@ class _Tile extends StatelessWidget {
             ?sub,
             const Spacer(),
             ?badge,
+            if (badge != null && action != null)
+              const SizedBox(height: UiSpace.xs),
             ?action,
           ],
         ),
@@ -576,7 +584,7 @@ class _Tile extends StatelessWidget {
       LayoutBuilder(
         builder: (context, box) {
           // Too narrow to share a line: stack it, so names stay readable.
-          if (box.maxWidth < _stackBelow) {
+          if (box.maxWidth < UiBreak.stackRow) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: UiSpace.xs,
@@ -596,7 +604,7 @@ class _Tile extends StatelessWidget {
             );
           }
           return ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
+            constraints: const BoxConstraints(minHeight: UiSize.control),
             child: Row(
               spacing: UiSpace.md,
               children: [
@@ -623,7 +631,7 @@ class _Tile extends StatelessWidget {
                       child: badge,
                     ),
                   ),
-                if (action != null) Flexible(child: action),
+                ?action,
                 MoreButton(e.project.name),
               ],
             ),

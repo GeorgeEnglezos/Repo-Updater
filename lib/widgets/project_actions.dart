@@ -6,12 +6,14 @@ import 'package:flutter/material.dart';
 
 import '../models/project.dart';
 import '../services/app_state.dart';
+import '../services/asset_picker.dart';
+import '../services/format.dart';
 import '../services/installer.dart';
 import '../services/links.dart';
 import '../services/sideload.dart';
 import '../theme/ui_tokens.dart';
 import 'file_chooser.dart';
-import 'install_sheet.dart';
+import 'install_dialog.dart';
 import 'platforms.dart';
 
 void say(BuildContext context, String text) =>
@@ -42,21 +44,39 @@ Future<void> downloadLatest(
   final asset = await chooseFile(context, p, release, pick);
   if (asset == null) return;
   // A resize can rebuild the row behind the dialog; the choice still stands.
-  state.download(p, release, asset);
+  await state.rememberFile(p, release, asset, thenInstall: false);
 }
 
-/// Install or Update: opens the sheet, fetching the file first when Update
+/// Install or Update: opens the dialog, fetching the file first when Update
 /// needs it.
 Future<void> installLatest(
   BuildContext context,
   AppState state,
   Project p,
 ) async {
-  if (!state.updateNeedsDownload(p)) return showInstallSheet(context, state, p);
+  if (!state.updateNeedsDownload(p)) {
+    return showInstallDialog(context, state, p);
+  }
   final release = p.latestRelease!;
   final pick = state.pickFor(p);
-  final asset = pick.asset ?? await chooseFile(context, p, release, pick);
-  if (asset != null) state.downloadThenInstall(p, release, asset);
+  return installFile(context, state, p, release, pick);
+}
+
+/// Fetches [release]'s file and opens its install, asking which when several
+/// fit equally.
+Future<void> installFile(
+  BuildContext context,
+  AppState state,
+  Project p,
+  Release release,
+  AssetPick pick,
+) async {
+  if (pick.asset case final asset?) {
+    return state.downloadThenInstall(p, release, asset);
+  }
+  final asset = await chooseFile(context, p, release, pick);
+  if (asset == null) return;
+  await state.rememberFile(p, release, asset, thenInstall: true);
 }
 
 /// The next step a phone card offers, or null. A running download or
@@ -137,13 +157,15 @@ Future<void> _adbHelp(BuildContext context) => showDialog<void>(
       '3. Plug the phone in by USB and allow this computer.',
     ),
     actions: [
+      // Leaves the steps on screen, so it is not the button that finishes.
       OutlinedButton(
-        onPressed: () => Navigator.pop(dialogContext),
-        child: const Text('Close'),
-      ),
-      FilledButton(
         onPressed: () => openWebLink(platformToolsUrl),
         child: const Text('Get platform-tools'),
+      ),
+      FilledButton(
+        autofocus: true,
+        onPressed: () => Navigator.pop(dialogContext),
+        child: const Text('Close'),
       ),
     ],
   ),
@@ -151,6 +173,100 @@ Future<void> _adbHelp(BuildContext context) => showDialog<void>(
 
 /// What to delete along with projects leaving the library.
 typedef RemoveChoice = ({bool files, bool app});
+
+const RemoveChoice keepAll = (files: false, app: false);
+
+/// Starts a sentence about [n] of the [all] projects a dialog is about.
+String someOf(int n, int all) => all == 1
+    ? 'It is'
+    : n == 1
+    ? '1 of them is'
+    : '$n of them are';
+
+/// How many of [ps] have a portable app that can be deleted with them.
+int _appsToDelete(AppState state, List<Project> ps) =>
+    ps.where((p) => !state.isInstalling(p) && state.ownApp(p) != null).length;
+
+/// What to know and choose before [projects] leave the library, in every
+/// dialog that removes some: installs that go on, then the offers to delete
+/// their downloads and their portable apps.
+class RemoveExtras extends StatelessWidget {
+  const RemoveExtras({
+    super.key,
+    required this.state,
+    required this.projects,
+    required this.choice,
+    required this.onChanged,
+  });
+
+  final AppState state;
+  final List<Project> projects;
+  final RemoveChoice choice;
+  final ValueChanged<RemoveChoice> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final one = projects.length == 1;
+    final installing = projects.where(state.isInstalling).length;
+    final withFiles = projects.any(
+      (p) => !state.isInstalling(p) && state.hasFiles(p),
+    );
+    final apps = _appsToDelete(state, projects);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (installing > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: UiSpace.sm),
+            child: Text(
+              '${someOf(installing, projects.length)} still being installed. '
+              'That goes on, and '
+              '${installing == 1 ? 'its files and app' : 'their files and apps'} '
+              'stay.',
+            ),
+          ),
+        if (withFiles)
+          CheckboxListTile(
+            key: const ValueKey('remove-files'),
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: choice.files,
+            onChanged: (v) => onChanged((files: v ?? false, app: choice.app)),
+            title: Text(
+              one
+                  ? 'Also delete its downloaded files'
+                  : 'Also delete their downloaded files',
+            ),
+          ),
+        if (apps > 0)
+          CheckboxListTile(
+            key: const ValueKey('remove-app'),
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: choice.app,
+            onChanged: (v) => onChanged((files: choice.files, app: v ?? false)),
+            title: Text(
+              one
+                  ? 'Also delete its installed app'
+                  : apps == 1
+                  ? 'Also delete the installed app'
+                  : 'Also delete the $apps installed apps',
+            ),
+            subtitle: Text(
+              apps == 1
+                  ? 'With its shortcuts and backups. Saves inside the app '
+                        'folder go too. It goes to the '
+                        '${state.installs.binName}.'
+                  : 'With their shortcuts and backups. Saves inside the app '
+                        'folders go too. They go to the '
+                        '${state.installs.binName}.',
+            ),
+          ),
+      ],
+    );
+  }
+}
 
 /// Asks before [ps] leave the library, offering to delete their downloads
 /// and their portable apps too. Null when cancelled.
@@ -161,14 +277,12 @@ Future<RemoveChoice?> confirmRemove(
 ) {
   final t = context.ui;
   final one = ps.length == 1;
-  final withFiles = ps.where(state.hasFiles).length;
-  final withApp = ps.where((p) => state.ownApp(p) != null).length;
-  var delete = false;
-  var deleteApp = false;
+  var choice = keepAll;
   return showDialog<RemoveChoice>(
     context: context,
     builder: (dialogContext) => StatefulBuilder(
       builder: (dialogContext, setState) => AlertDialog(
+        scrollable: true,
         title: Text(
           one ? 'Remove ${ps.first.name}?' : 'Remove ${ps.length} projects?',
         ),
@@ -178,41 +292,14 @@ Future<RemoveChoice?> confirmRemove(
           children: [
             Text(
               '${one ? 'It leaves' : 'They leave'} your library. Installed '
-              'apps stay${withApp > 0 ? ' unless you delete them' : ''}.',
+              'apps stay${_appsToDelete(state, ps) > 0 ? ' unless you delete them' : ''}.',
             ),
-            if (withFiles > 0)
-              CheckboxListTile(
-                key: const ValueKey('remove-files'),
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: delete,
-                onChanged: (v) => setState(() => delete = v ?? false),
-                title: Text(
-                  one
-                      ? 'Also delete its downloaded files'
-                      : 'Also delete their downloaded files',
-                ),
-              ),
-            if (withApp > 0)
-              CheckboxListTile(
-                key: const ValueKey('remove-app'),
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: deleteApp,
-                onChanged: (v) => setState(() => deleteApp = v ?? false),
-                title: Text(
-                  one
-                      ? 'Also delete its installed app'
-                      : withApp == 1
-                      ? 'Also delete the installed app'
-                      : 'Also delete the $withApp installed apps',
-                ),
-                subtitle: Text(
-                  'With its shortcuts and backups. Saves inside the app '
-                  'folder go too. ${withApp == 1 ? 'It goes' : 'They go'} '
-                  'to the ${state.installs.binName}.',
-                ),
-              ),
+            RemoveExtras(
+              state: state,
+              projects: ps,
+              choice: choice,
+              onChanged: (c) => setState(() => choice = c),
+            ),
           ],
         ),
         actions: [
@@ -221,9 +308,8 @@ Future<RemoveChoice?> confirmRemove(
             child: const Text('Cancel'),
           ),
           OutlinedButton(
-            style: destructiveStyle(t),
-            onPressed: () =>
-                Navigator.pop(dialogContext, (files: delete, app: deleteApp)),
+            style: t.destructiveButton,
+            onPressed: () => Navigator.pop(dialogContext, choice),
             child: const Text('Remove'),
           ),
         ],
@@ -359,11 +445,65 @@ Future<void> removeAs(
   }
 }
 
-/// The red outline of a button that removes something.
-ButtonStyle destructiveStyle(UiTokens t) => OutlinedButton.styleFrom(
-  foregroundColor: t.error,
-  side: BorderSide(color: t.error),
-);
+/// Offers to move the [AppState.misplaced] projects' files and apps into
+/// the current layout, then says what stayed and how to retry.
+Future<void> offerMove(BuildContext context, AppState state) async {
+  final count = state.misplaced.length;
+  if (count == 0) return;
+  final where = state.settings.groupByFolder
+      ? '<download folder>/<library folder>/<project>'
+      : '<download folder>/<project>';
+  final move = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('Move downloaded files?'),
+      content: Text(
+        '${plural(count, 'project has', 'projects have')} files or '
+        'apps in the old layout. Move them to $where?\n\n'
+        "Installed portable apps move too. One that's running stays.",
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Leave them'),
+        ),
+        FilledButton(
+          autofocus: true,
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('Move files'),
+        ),
+      ],
+    ),
+  );
+  if (move != true) return;
+  final (:held, :blocked) = await state.moveDownloads();
+  if ((held == 0 && blocked == 0) || !context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text("Some things didn't move"),
+      content: Text(
+        [
+          if (held > 0)
+            '${plural(held, 'project')} kept files where they were, likely '
+                'because a program has them open. Close it, then open Clean '
+                'up to try again.',
+          if (blocked > 0)
+            '${plural(blocked, 'app')} stayed because '
+                'an older copy is already in the new place. Clean up can '
+                'clear it and then offers this move again.',
+        ].join('\n\n'),
+      ),
+      actions: [
+        FilledButton(
+          autofocus: true,
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('Close'),
+        ),
+      ],
+    ),
+  );
+}
 
 /// Asks before something that can't be undone. [action] names the red button.
 Future<bool> confirmDestructive(
@@ -384,7 +524,7 @@ Future<bool> confirmDestructive(
           child: const Text('Cancel'),
         ),
         OutlinedButton(
-          style: destructiveStyle(t),
+          style: t.destructiveButton,
           onPressed: () => Navigator.pop(dialogContext, true),
           child: Text(action),
         ),

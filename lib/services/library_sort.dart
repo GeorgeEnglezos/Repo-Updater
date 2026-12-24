@@ -1,6 +1,23 @@
 import '../models/project.dart';
 import 'settings.dart';
 
+/// [projects] under each of [folders] they are in, in that order, and those
+/// in none last, under null. One in several comes once, under its first.
+List<(Folder?, List<Project>)> byFolder(
+  List<Project> projects,
+  List<Folder> folders,
+) {
+  final known = {for (final f in folders) f.id};
+  final groups = <String?, List<Project>>{};
+  for (final p in projects) {
+    (groups[p.folderIds.where(known.contains).firstOrNull] ??= []).add(p);
+  }
+  return [
+    for (final f in <Folder?>[...folders, null])
+      if (groups[f?.id] case final ps?) (f, ps),
+  ];
+}
+
 /// [projects] in the order [sort] asks for. Ties go by name.
 List<Project> sortProjects(List<Project> projects, LibrarySort sort) {
   if (sort == LibrarySort.added) return projects;

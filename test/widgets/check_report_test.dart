@@ -5,8 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:repo_updater/services/library_store.dart';
 
 import '../fixtures.dart';
-import '../screens_test.dart' show settle;
-import '../widget_test.dart' show pumpApp, stateWith;
+import '../pump.dart';
 
 const _desktop = Size(1280, 900);
 
@@ -52,6 +51,14 @@ void main() {
     await state.checkAll();
     await settle(tester);
 
+    final handle = tester.ensureSemantics();
+    expect(
+      tester.getSemantics(
+        find.textContaining('Checked at').hitTestable().first,
+      ),
+      isSemantics(isButton: true, hasTapAction: true),
+    );
+    handle.dispose();
     expect(find.text('2 checked: 1 new release, 1 error'), findsOneWidget);
     await tester.tap(find.text('Details'));
     await settle(tester);

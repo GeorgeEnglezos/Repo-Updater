@@ -74,60 +74,62 @@ class _AccountRow extends StatelessWidget {
         ? state.githubRateLimit?.resetAt?.toLocal()
         : null;
     void connect() => showConnectDialog(context, state, host);
+    final text = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: UiSpace.xs,
+      children: [
+        Text(hostName(host), style: t.label),
+        Text(
+          account == null
+              ? 'Not connected'
+              : '@${account.login}, token ${expired ? 'expired' : 'ok'}',
+          style: expired ? t.caption.copyWith(color: t.error) : t.caption,
+        ),
+        if (limitReset != null)
+          Text(
+            "Anonymous: GitHub's limit of 60 requests an hour is used up. "
+            'Resets at ${TimeOfDay.fromDateTime(limitReset).format(context)}.',
+            style: t.caption,
+          ),
+      ],
+    );
+    final buttons = Wrap(
+      spacing: UiSpace.sm,
+      runSpacing: UiSpace.sm,
+      children: [
+        if (limitReset != null)
+          FilledButton(onPressed: connect, child: const Text('Connect'))
+        else if (account == null || expired)
+          OutlinedButton(
+            onPressed: connect,
+            child: Text(account == null ? 'Connect' : 'Reconnect'),
+          ),
+        if (account != null)
+          OutlinedButton(
+            onPressed: () => _disconnect(context),
+            child: const Text('Disconnect'),
+          ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(
         horizontal: UiSpace.lg,
         vertical: UiSpace.md,
       ),
-      child: Row(
-        spacing: UiSpace.sm,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: UiSpace.xs,
-              children: [
-                Text(
-                  hostName(host),
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: t.foreground,
-                  ),
-                ),
-                Text(
-                  account == null
-                      ? 'Not connected'
-                      : '@${account.login}, token '
-                            '${expired ? 'expired' : 'ok'}',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: expired ? t.error : t.mutedForeground,
-                  ),
-                ),
-                if (limitReset != null)
-                  Text(
-                    "Anonymous: GitHub's limit of 60 requests an hour is used "
-                    'up. Resets at '
-                    '${TimeOfDay.fromDateTime(limitReset).format(context)}.',
-                    style: TextStyle(fontSize: 13, color: t.mutedForeground),
-                  ),
-              ],
-            ),
-          ),
-          if (limitReset != null)
-            FilledButton(onPressed: connect, child: const Text('Connect'))
-          else if (account == null || expired)
-            OutlinedButton(
-              onPressed: connect,
-              child: Text(account == null ? 'Connect' : 'Fix'),
-            ),
-          if (account != null)
-            OutlinedButton(
-              onPressed: () => _disconnect(context),
-              child: const Text('Disconnect'),
-            ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, box) => box.maxWidth < UiBreak.stackRow
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: UiSpace.sm,
+                children: [text, buttons],
+              )
+            : Row(
+                spacing: UiSpace.sm,
+                children: [
+                  Expanded(child: text),
+                  buttons,
+                ],
+              ),
       ),
     );
   }
@@ -160,7 +162,7 @@ class ExpiredAccountBanner extends StatelessWidget {
     color: context.ui.error,
     action: TextButton(
       onPressed: () => showConnectDialog(context, state, host),
-      child: const Text('Fix'),
+      child: const Text('Reconnect'),
     ),
   );
 }
@@ -250,7 +252,7 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                   tooltip: _shown ? 'Hide token' : 'Show token',
                   icon: Icon(
                     _shown ? Icons.visibility_off : Icons.visibility,
-                    size: 18,
+                    size: UiSize.icon,
                   ),
                   onPressed: () => setState(() => _shown = !_shown),
                 ),

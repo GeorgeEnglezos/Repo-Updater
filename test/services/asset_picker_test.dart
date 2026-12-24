@@ -233,6 +233,59 @@ void main() {
     );
   });
 
+  test('a build for a CPU this device cannot run is never picked', () {
+    expect(
+      pick('android', 'arm64', files(['app-x86.apk', 'app-armeabi-v7a.apk'])),
+      'app-armeabi-v7a.apk',
+    );
+    final goStyle = files([
+      'tool_linux_386.tar.gz',
+      'tool_linux_arm.tar.gz',
+      'tool_linux_riscv64.tar.gz',
+    ]);
+    expect(
+      pickAsset(goStyle, const Target('linux', 'x64')).candidates,
+      isEmpty,
+    );
+  });
+
+  test('x86-64 is the x64 build, with a hyphen or an underscore', () {
+    expect(archOf('app-linux-x86-64.tar.gz'), 'x64');
+    expect(archOf('app-x86_64.AppImage'), 'x64');
+    expect(pick('linux', 'arm64', files(['app-linux-x86-64.tar.gz'])), isNull);
+  });
+
+  test('a 32-bit build is picked only on Windows, below a 64-bit one', () {
+    expect(pick('windows', 'x64', files(['app-x86.exe'])), 'app-x86.exe');
+    expect(
+      pick('windows', 'x64', files(['app-x86.exe', 'app-x64.exe'])),
+      'app-x64.exe',
+    );
+    expect(pick('linux', 'x64', files(['app-i686.AppImage'])), isNull);
+  });
+
+  test('arm, x86 and 386 are a CPU only where a release uses them as one', () {
+    for (final (os, arch, name) in [
+      ('windows', 'x64', 'arm-template-viewer-setup.exe'),
+      ('windows', 'x64', 'gcc-arm-none-eabi-10.3-win32.exe'),
+      ('windows', 'arm64', 'app-windows-arm.zip'),
+      ('linux', 'x64', 'app-1.2.386.deb'),
+      ('android', 'arm64', 'org.example.app_386.apk'),
+      ('macos', 'x64', 'app-mac-x86.dmg'),
+    ]) {
+      expect(pick(os, arch, files([name])), name);
+    }
+    // On a Mac both names are 64-bit builds, so the user still chooses.
+    final mac = files(['app-mac-arm.dmg', 'app-mac-intel.dmg']);
+    expect(pickAsset(mac, const Target('macos', 'arm64')).ambiguous, isTrue);
+  });
+
+  test('a file that names several CPUs fits when one of them runs here', () {
+    final both = files(['app-x64-armv7-setup.exe']);
+    expect(pick('windows', 'arm64', both), isNotNull);
+    expect(pick('windows', 'x64', both), isNotNull);
+  });
+
   test('a 32-bit ARM phone takes its own build, and a 64-bit one may', () {
     final assets = files(['app-arm64-v8a.apk', 'app-armeabi-v7a.apk']);
     expect(

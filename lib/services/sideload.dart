@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/project.dart';
+import 'device.dart';
 import 'installer.dart' show Run;
 
 /// Where Google hands out adb, for the setup hint.
@@ -17,9 +18,9 @@ Run runAdb = (executable, arguments, {environment}) =>
 
 /// [p]'s downloaded APK, when a desktop could send it to a phone.
 String? phoneApk(Project p) {
-  if (Platform.isAndroid) return null;
+  if (isAndroid) return null;
   return [
-    ?p.extraFiles['android']?.file,
+    ?p.extraFiles[Os.android]?.file,
     ?p.downloadedFile,
   ].where((f) => f.toLowerCase().endsWith('.apk')).firstOrNull;
 }
@@ -28,7 +29,6 @@ String? phoneApk(Project p) {
 /// the next send would fail the same way.
 typedef Sent = ({String message, bool reachedPhone});
 
-const _listing = Duration(seconds: 30);
 const _installing = Duration(minutes: 10);
 
 const Sent _silent = (
@@ -44,7 +44,7 @@ Future<Sent?> sideload(String apk) async {
   final run = runAdb;
   final ProcessResult listed;
   try {
-    listed = await run('adb', ['devices', '-l']).timeout(_listing);
+    listed = await run('adb', ['devices', '-l']).timeout(toolTimeout);
   } on ProcessException {
     return null;
   } on TimeoutException {
@@ -79,6 +79,8 @@ Future<Sent?> sideload(String apk) async {
   final ProcessResult r;
   try {
     r = await run('adb', ['install', '-r', apk]).timeout(_installing);
+  } on ProcessException {
+    return null;
   } on TimeoutException {
     return _silent;
   }

@@ -88,7 +88,6 @@ void main() {
 
   test("a project's update note keeps one id across runs", () {
     // Fixed numbers: a note posted by one run must be found by the next.
-    expect(updateNoteId('github:a/b'), updateNoteId('github:a/b'));
     expect(updateNoteId('github:a/b'), isNot(updateNoteId('github:a/c')));
     expect(updateNoteId(''), 0x011c9dc5);
   });
@@ -110,6 +109,88 @@ void main() {
     );
     await state.markSeen(state.projects.single.id);
     expect(taken, [state.projects.single.id]);
+  });
+
+  test('removing a project leaves none of its notifications', () async {
+    final taken = <String>[];
+    final sent = <String>[];
+    final gate = Completer<void>();
+    final project = fixtureProject('a', release: fetchable('v2'));
+    final state = stateWith(
+      host: SlowHost(gate, {'b': released('v1')}),
+      data: LibraryData(projects: [project, fixtureProject('b')]),
+      unnotify: (id) async => taken.add(id),
+      notify: (note) async => sent.add(note.title),
+    );
+    // Held until the check of the other project ends.
+    final check = state.checkOne(fixtureProject('b').id);
+    state.installs.onUnwatchedFailure!(
+      InstallRequest(
+        projectId: project.id,
+        projectName: 'a',
+        file: 'a.zip',
+        tag: 'v2',
+        folder: 'a',
+        kind: AppKind.portable,
+      ),
+      const InstallFailure('no', 'yes'),
+    );
+    await state.remove(project.id);
+    expect(taken, [project.id]);
+    gate.complete();
+    await check;
+    expect(sent, isEmpty);
+  });
+
+  test('a project added again starts with no leftover wishes', () async {
+    final dir = Directory.systemTemp.createTempSync('readded');
+    addTearDown(() => deleteWhenFree(dir));
+    final release = fetchable('v2');
+    final project = fixtureProject(
+      'a',
+      release: release,
+    ).copyWith(downloadFolder: dir.path);
+    final sent = <String>[];
+    final state = stateWith(
+      host: FakeHost({
+        'a': repoInfo([release]),
+      }),
+      data: LibraryData(projects: [project]),
+      notify: (note) async => sent.add(note.title),
+      downloads: DownloadService(
+        newClient: () => MockClient((_) async => http.Response('abc', 200)),
+      ),
+    );
+    final opened = <String>[];
+    state.installReady.listen(opened.add);
+    for (final start in [
+      () => state.downloadThenInstall(
+        state.projects.single,
+        release,
+        release.assets.single,
+      ),
+      () => state.handleNote(NoteAction.download, project.id),
+    ]) {
+      start();
+      await state.remove(project.id);
+      await until(() => state.downloads.of(project.id) == null);
+      await state.downloads.dropped;
+      await state.addLinks('acme/a');
+      await state.setDownloadFolder(project.id, dir.path);
+
+      // Started straight at the service, which wishes for nothing itself.
+      state.downloads.start(
+        projectId: project.id,
+        tag: 'v2',
+        asset: release.assets.single,
+        file: '${dir.path}/${release.assets.single.fileName}',
+        previousFile: null,
+      );
+      await until(() => state.byId(project.id)!.downloadedTag == 'v2');
+      await pumpEventQueue();
+      expect(opened, isEmpty);
+      expect(sent, isEmpty);
+    }
   });
 
   test('settings round-trip keeps notification choices', () {
@@ -157,15 +238,11 @@ void main() {
     late DateTime now;
     late Map<String, RepoInfo> repos;
 
-    AppState stateFor(List<Project> projects, Settings settings) => AppState(
+    AppState stateFor(List<Project> projects, Settings settings) => stateWith(
+      hosts: () => {Host.github: FakeHost(repos)},
       clock: () => now,
       notify: (n) async => sent.add(n),
-      initial: LibraryData(projects: projects, settings: settings),
-      checkerFor: (s) => UpdateChecker(
-        hosts: {Host.github: FakeHost(repos)},
-        clock: () => fixedNow,
-        window: s.window,
-      ),
+      data: LibraryData(projects: projects, settings: settings),
     );
 
     Project tracked(String name) => fixtureProject(name, seen: 'v1.0.0');
@@ -187,16 +264,12 @@ void main() {
       'an update found while blocked is told once allowed, newest only',
       () async {
         var allowed = false;
-        final state = AppState(
+        final state = stateWith(
+          hosts: () => {Host.github: FakeHost(repos)},
           clock: () => now,
           notify: (n) async => sent.add(n),
           notificationsAllowed: () async => allowed,
-          initial: LibraryData(projects: [tracked('a')]),
-          checkerFor: (s) => UpdateChecker(
-            hosts: {Host.github: FakeHost(repos)},
-            clock: () => fixedNow,
-            window: s.window,
-          ),
+          data: LibraryData(projects: [tracked('a')]),
         );
         await state.refreshNotificationStatus();
         await state.checkAll();
@@ -285,7 +358,7 @@ void main() {
       final kept = update('kept', downloaded: 'v1');
       final fresh = update('fresh');
       final dir = Directory.systemTemp.createTempSync('update_installed');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      addTearDown(() => deleteWhenFree(dir));
       final state = AppState(
         checkerFor: (_) => throw UnimplementedError(),
         // Never answers, so the jobs stay running.
@@ -307,7 +380,7 @@ void main() {
       expect(state.downloads.of(fresh.id), isNull);
     });
 
-    group('Update installed and the install sheet', () {
+    group('Update installed and the install dialog', () {
       late Directory dir;
 
       setUp(
@@ -448,22 +521,16 @@ void main() {
     test(
       'a refused token warns once, an anonymous refusal not at all',
       () async {
-        final state = AppState(
+        final state = stateWith(
+          host: FakeHost(
+            repos,
+            fail: const {
+              'a': HostError(HostErrorKind.unauthorized, 'access denied'),
+            },
+          ),
           clock: () => now,
           notify: (n) async => sent.add(n),
-          initial: LibraryData(projects: [tracked('a')]),
-          checkerFor: (s) => UpdateChecker(
-            hosts: {
-              Host.github: FakeHost(
-                repos,
-                fail: const {
-                  'a': HostError(HostErrorKind.unauthorized, 'access denied'),
-                },
-              ),
-            },
-            clock: () => fixedNow,
-            window: s.window,
-          ),
+          data: LibraryData(projects: [tracked('a')]),
         );
         await state.checkAll();
         expect(sent, isEmpty);

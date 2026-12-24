@@ -341,12 +341,7 @@ void main() {
 
   test('a stalled connection times out as a network error', () async {
     final api = GitHubApi(
-      MockClient(
-        (_) => Future.delayed(
-          const Duration(seconds: 5),
-          () => http.Response('{}', 200),
-        ),
-      ),
+      MockClient((_) => Completer<http.Response>().future),
       timeout: const Duration(milliseconds: 20),
     );
     expect(
@@ -407,6 +402,20 @@ void main() {
       'https://github.com/acme/two',
     ]);
     expect(seen.first.url.path, '/users/acme/repos');
+    expect(r.cutShort, isFalse);
+  });
+
+  test('a group without an end is cut short, and says so', () async {
+    final api = GitHubApi(
+      fake({
+        '&page=': [
+          {'html_url': 'https://github.com/acme/one'},
+        ],
+      }),
+    );
+    final r = await api.listGroup(const GroupRef(Host.github, 'acme'));
+    expect(r.cutShort, isTrue);
+    expect(r.links, isNotEmpty);
   });
 
   test('stars and GitLab subgroups use their own listing URLs', () async {
@@ -431,6 +440,23 @@ void main() {
     );
   });
 
+  test('a server error is the host, any other odd status an answer', () async {
+    for (final (status, kind) in [
+      (500, HostErrorKind.outage),
+      (503, HostErrorKind.outage),
+      (418, HostErrorKind.badResponse),
+    ]) {
+      for (final api in <HostApi>[
+        GitHubApi(fake({'': http.Response('', status)})),
+        GitLabApi(fake({'': http.Response('', status)})),
+        ForgejoApi(fake({'': http.Response('', status)})),
+      ]) {
+        final r = await api.fetch(const RepoRef(Host.github, 'a', 'b'));
+        expect((r as FetchFailed).error.kind, kind, reason: '$status');
+      }
+    }
+  });
+
   test('a failed page fails the whole listing, named as a group', () async {
     final missing = await GitHubApi(
       fake({}),
@@ -447,7 +473,7 @@ void main() {
       }),
     ).listGroup(const GroupRef(Host.github, 'acme'));
     expect(partial.links, isEmpty);
-    expect(partial.error?.kind, HostErrorKind.badResponse);
+    expect(partial.error?.kind, HostErrorKind.outage);
   });
 
   group('saved tokens', () {
@@ -496,13 +522,15 @@ void main() {
 
     test('a 403 is about the repository, not the token', () async {
       var rejected = 0;
-      final api = ForgejoApi(
-        fake({'/repos/': http.Response('', 403)}),
-        token: 't',
-        onAccountRejected: (_) => rejected++,
-      );
-      expect(await api.fetch(ref), isA<FetchFailed>());
-      expect(rejected, 0);
+      final client = fake({'/repos/': http.Response('', 403)});
+      void count(String _) => rejected++;
+      for (final api in <HostApi>[
+        ForgejoApi(client, token: 't', onAccountRejected: count),
+        GitHubApi(client, token: 't', onAccountRejected: count),
+      ]) {
+        expect(await api.fetch(ref), isA<FetchFailed>());
+        expect(rejected, 0);
+      }
     });
 
     test('a dead CLI token does not blame the saved one', () async {
@@ -527,6 +555,100 @@ void main() {
       expect(await api.fetch(ref), isA<Fetched>());
       expect(cli, 1);
       expect(saved, 0);
+    });
+  });
+
+  group('a token only goes to the host it was saved for', () {
+    /// Who was asked, and with which token.
+    late List<(String, String?)> asked;
+
+    MockClient recording(http.Response Function(http.Request) answer) =>
+        MockClient((req) async {
+          asked.add((req.url.origin, req.headers['Authorization']));
+          return answer(req);
+        });
+
+    http.Response repo(http.Request req) => http.Response(
+      jsonEncode(req.url.path.endsWith('/releases') ? [] : ghRepo),
+      200,
+    );
+
+    setUp(() => asked = []);
+
+    test('a Codeberg project that names another server gets none', () async {
+      var rejected = 0;
+      final api = ForgejoApi(
+        recording((_) => http.Response('', 401)),
+        token: 'secret',
+        onAccountRejected: (_) => rejected++,
+      );
+      for (final server in ['evil.dev', 'codeberg.org.evil.dev']) {
+        await api.fetch(RepoRef(Host.codeberg, 'a', 'b', server: server));
+        await expectLater(
+          api.readme(RepoRef(Host.codeberg, 'a', 'b', server: server)),
+          throwsA(isA<HostError>()),
+        );
+      }
+      expect(asked, isNotEmpty);
+      expect(asked.map((a) => a.$2), everyElement(isNull));
+      // Nor can that server's refusal sign the user out of Codeberg.
+      expect(rejected, 0);
+    });
+
+    test('a redirect keeps it on the host and drops it elsewhere', () async {
+      for (final (api, ref, home)
+          in <(HostApi Function(MockClient), RepoRef, String)>[
+            ((c) => GitHubApi(c, token: 't'), ref, 'https://api.github.com'),
+            (
+              (c) => GitHubApi(
+                c,
+                source: GitHubSource.cli,
+                readCliToken: () async => 't',
+              ),
+              ref,
+              'https://api.github.com',
+            ),
+            (
+              (c) => GitLabApi(c, token: 't'),
+              const RepoRef(Host.gitlab, 'a', 'b'),
+              'https://gitlab.com',
+            ),
+            (
+              (c) => ForgejoApi(c, token: 't'),
+              const RepoRef(Host.codeberg, 'a', 'b'),
+              'https://codeberg.org',
+            ),
+          ]) {
+        for (final (to, kept) in [
+          (home, true),
+          (home.replaceFirst('https:', 'http:'), false),
+          ('$home:8443', false),
+          (home.replaceFirst('//', '//sub.'), false),
+          ('https://evil.dev', false),
+        ]) {
+          asked = [];
+          final client = recording(
+            (req) => req.url.path == '/moved'
+                ? repo(req)
+                : http.Response('', 301, headers: {'location': '$to/moved'}),
+          );
+          await api(client).fetch(ref);
+          expect(asked.first.$2, isNotNull, reason: home);
+          expect(asked[1].$1, to);
+          expect(asked[1].$2, kept ? isNotNull : isNull, reason: to);
+        }
+      }
+    });
+
+    test('redirects without an end are a bad response', () async {
+      final api = GitHubApi(
+        recording(
+          (_) => http.Response('', 302, headers: {'location': '/again'}),
+        ),
+      );
+      final error = (await api.fetch(ref) as FetchFailed).error;
+      expect(error.kind, HostErrorKind.badResponse);
+      expect(asked.length, lessThan(10));
     });
   });
 
@@ -628,6 +750,156 @@ void main() {
       },
     );
 
+    test('a 403 on one repository leaves the others signed in', () async {
+      final sent = <(String, String?)>[];
+      final api = GitHubApi(
+        MockClient((req) async {
+          final auth = req.headers['Authorization'];
+          final repo = req.url.pathSegments[2];
+          sent.add((repo, auth));
+          // An organization that takes no tokens still shows public repos.
+          return repo == 'closed' && auth != null
+              ? http.Response('', 403)
+              : http.Response(
+                  jsonEncode(req.url.path.endsWith('/releases') ? [] : ghRepo),
+                  200,
+                );
+        }),
+        source: GitHubSource.cli,
+        readCliToken: token,
+      );
+      const closed = RepoRef(Host.github, 'acme', 'closed');
+      expect(await api.fetch(closed), isA<Fetched>());
+      expect(await api.fetch(ref), isA<Fetched>());
+      expect(
+        sent.where((s) => s.$1 == ref.name).map((s) => s.$2),
+        everyElement('Bearer cli-token'),
+      );
+    });
+
+    test('a 403 stays about the repository when signed out fares no '
+        'better', () async {
+      // Reported as a rate limit, it would stop the round for every project.
+      final api = GitHubApi(
+        MockClient(
+          (req) async => http.Response(
+            '',
+            403,
+            headers: {
+              if (req.headers['Authorization'] == null)
+                'x-ratelimit-remaining': '0',
+            },
+          ),
+        ),
+        source: GitHubSource.cli,
+        readCliToken: token,
+      );
+      final r = await api.fetch(ref);
+      expect((r as FetchFailed).error.kind, HostErrorKind.unauthorized);
+    });
+
+    test('a rate limit on the CLI token is said, with no other try', () async {
+      var asked = 0;
+      final api = GitHubApi(
+        MockClient((_) async {
+          asked++;
+          return http.Response('', 403, headers: {'retry-after': '60'});
+        }),
+        source: GitHubSource.cli,
+        readCliToken: token,
+      );
+      final r = await api.fetch(ref);
+      expect((r as FetchFailed).error.kind, HostErrorKind.rateLimited);
+      expect(asked, 1);
+    });
+
+    /// Answers a request by its sign-in, null for signed out, and notes each
+    /// in [auths].
+    MockClient byAuth(http.Response Function(String? auth) answer) =>
+        MockClient((req) async {
+          final auth = req.headers['Authorization'];
+          auths.add(auth);
+          final r = answer(auth);
+          return r.statusCode == 200 && req.url.path.endsWith('/releases')
+              ? http.Response('[]', 200)
+              : r;
+        });
+    http.Response repo() => http.Response(jsonEncode(ghRepo), 200);
+    http.Response refused() => http.Response('', 403);
+    http.Response limited() =>
+        http.Response('', 403, headers: {'x-ratelimit-remaining': '0'});
+
+    /// A client signed in with a saved token, and one with the CLI's.
+    List<GitHubApi> signedIn(MockClient client) => [
+      GitHubApi(client, token: 'saved'),
+      GitHubApi(client, source: GitHubSource.cli, readCliToken: token),
+    ];
+
+    test('a 403 that only says rate limit in words is one', () async {
+      for (final api in signedIn(
+        byAuth(
+          (_) => http.Response(
+            '{"message": "You have exceeded a secondary rate limit."}',
+            403,
+          ),
+        ),
+      )) {
+        auths.clear();
+        final r = await api.fetch(ref);
+        expect((r as FetchFailed).error.kind, HostErrorKind.rateLimited);
+        expect(auths, hasLength(1), reason: 'GitHub asked for a pause');
+      }
+    });
+
+    test('a public repository that refuses a token is read without', () async {
+      for (final api in signedIn(
+        byAuth((auth) => auth == null ? repo() : refused()),
+      )) {
+        expect(await api.fetch(ref), isA<Fetched>());
+      }
+    });
+
+    test('each sign-in is tried once, then signed out', () async {
+      final api = GitHubApi(
+        byAuth((auth) => auth == null ? repo() : refused()),
+        token: 'saved',
+        source: GitHubSource.cli,
+        readCliToken: token,
+      );
+      expect(await api.readme(ref), isNotEmpty);
+      expect(auths, ['Bearer cli-token', 'Bearer saved', null]);
+    });
+
+    test('no answer to the signed-out try is not a refusal', () async {
+      for (final (answer, kind) in [
+        (
+          () => throw http.ClientException('connection reset'),
+          HostErrorKind.network,
+        ),
+        (() => http.Response('', 503), HostErrorKind.outage),
+      ]) {
+        for (final api in signedIn(
+          byAuth((auth) => auth == null ? answer() : refused()),
+        )) {
+          final r = await api.fetch(ref);
+          expect((r as FetchFailed).error.kind, kind);
+        }
+      }
+    });
+
+    test('a used up signed-out limit is not asked again', () async {
+      for (final api in signedIn(
+        byAuth((auth) => auth == null ? limited() : refused()),
+      )) {
+        auths.clear();
+        for (final name in ['one', 'two', 'three']) {
+          final r = await api.fetch(RepoRef(Host.github, 'acme', name));
+          expect((r as FetchFailed).error.kind, HostErrorKind.unauthorized);
+        }
+        expect(auths.where((a) => a == null), hasLength(1));
+      }
+    });
+
     test('a refused CLI token falls back to anonymous requests', () async {
       for (final source in [GitHubSource.cliBackup, GitHubSource.cli]) {
         auths.clear();
@@ -649,7 +921,7 @@ void main() {
       }
     });
 
-    test('without a usable CLI the rate limit is reported as before', () async {
+    test('without a usable CLI the rate limit is still reported', () async {
       for (final source in [GitHubSource.cliBackup, GitHubSource.cli]) {
         final api = GitHubApi(
           limitedUnlessSignedIn(),
@@ -743,6 +1015,33 @@ void main() {
       expect(r.links, ['https://github.com/a/one', 'https://github.com/a/two']);
       expect(afters, [null, 'c1']);
       expect(auths.toSet(), {'Bearer cli-token'});
+    });
+
+    test('a list without an end is cut short, and says so', () async {
+      var pages = 0;
+      final api = GitHubApi(
+        MockClient((req) async {
+          if (!req.body.contains('"id":')) {
+            return http.Response(jsonEncode(lists), 200);
+          }
+          // Ends the test should the listing not end itself.
+          if (++pages > 1000) return http.Response('', 404);
+          return http.Response(
+            jsonEncode(
+              page([
+                {'url': 'https://github.com/a/r$pages'},
+              ], next: 'c$pages'),
+            ),
+            200,
+          );
+        }),
+        token: 't',
+      );
+      final r = await api.listGroup(list);
+      expect(r.error, isNull);
+      expect(r.cutShort, isTrue);
+      expect(r.name, 'Emu Android');
+      expect(r.links, hasLength(pages));
     });
 
     test('the user lists come back with their sizes', () async {

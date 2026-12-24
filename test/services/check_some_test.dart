@@ -1,11 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:repo_updater/models/project.dart';
 import 'package:repo_updater/services/app_state.dart';
+import 'package:repo_updater/services/device.dart' show toolTimeout;
 import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
-import 'package:repo_updater/services/update_checker.dart';
 
 import '../fixtures.dart';
 
@@ -15,7 +16,7 @@ class _CountingStore extends LibraryStore {
   var saves = 0;
 
   @override
-  Future<void> save(LibraryData data) async => saves++;
+  Future<bool> save(LibraryData data) async => ++saves > 0;
 }
 
 InstalledApp _linked(String systemName, [String? folder]) => InstalledApp(
@@ -43,16 +44,17 @@ void main() {
     });
   });
 
-  AppState make(List<Project> projects, {DateTime Function()? clock}) =>
-      AppState(
-        clock: clock ?? DateTime.now,
-        store: store,
-        checkerFor: (s) => UpdateChecker(
-          hosts: {Host.github: host},
-          clock: () => fixedNow,
-          window: s.window,
-        ),
-        installs: InstallService(
+  AppState make(
+    List<Project> projects, {
+    DateTime Function()? clock,
+    InstallService? installs,
+  }) => stateWith(
+    host: host,
+    clock: clock,
+    store: store,
+    installs:
+        installs ??
+        InstallService(
           os: 'windows',
           run: (exe, args, {environment}) async {
             if (!exe.endsWith('reg.exe')) return ProcessResult(0, 0, '', '');
@@ -65,8 +67,8 @@ void main() {
             );
           },
         ),
-        initial: LibraryData(projects: projects),
-      );
+    data: LibraryData(projects: projects),
+  );
 
   Project project(String name, [InstalledApp? app]) =>
       fixtureProject(name).copyWith(app: app);
@@ -92,6 +94,25 @@ void main() {
     expect(host.asked, ['one', 'two', 'three']);
   });
 
+  testWidgets('a system tool that hangs does not stop the check', (
+    tester,
+  ) async {
+    final state = make(
+      [project('one', _linked('One')), project('two')],
+      installs: InstallService(
+        os: 'macos',
+        run: (_, _, {environment}) => Completer<ProcessResult>().future,
+      ),
+    );
+    unawaited(state.checkAll());
+    await tester.pump(toolTimeout);
+    await tester.pump();
+    expect(state.checking, isFalse);
+    expect(state.notice, isNull);
+    expect(host.asked, ['one', 'two']);
+    expect(state.appMissing(state.projects.first.id), isFalse);
+  });
+
   test('checking an unlinked project reads no installed programs', () async {
     final state = make([project('one', _linked('One')), project('two')]);
     await state.checkOne(state.projects.last.id);
@@ -105,13 +126,13 @@ void main() {
     ], true);
     expect(state.projects.every((p) => p.autoDownload), isTrue);
     expect(host.asked, ['one', 'two', 'three']);
-    // The switches, the check and what follows it. One by one was six.
+    // The switches, the check and what follows it, however many projects.
     expect(store.saves, lessThanOrEqualTo(3));
   });
 
   test('an app that renamed itself after updating stays linked', () async {
     final dir = Directory.systemTemp.createTempSync('renamed');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => deleteWhenFree(dir));
     listing =
         'HKEY_CURRENT_USER\\x\n'
         '    DisplayName    REG_SZ    One 25.00 (x64)\n'

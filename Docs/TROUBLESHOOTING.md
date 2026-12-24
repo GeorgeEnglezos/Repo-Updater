@@ -6,11 +6,11 @@ Signed out, GitHub allows only 60 checks an hour. Connect GitHub in Settings →
 
 ## A project shows no update for a new release
 
-New releases wait out the wait time set in Settings → Wait time before they count. The Notifications page lists them under Waiting. Lower the wait time, or set it to zero, to see releases as soon as they are published.
+New releases wait out the wait time set in Settings → Wait time before they count. The Updates page lists them under Waiting. Lower the wait time, or set it to zero, to see releases as soon as they are published.
 
 ## The wrong file is picked, or none
 
-Open the project and click Choose file to pick another file from the release. When several files fit equally, the app asks. Your choice is remembered for later releases.
+When several files of a release fit your device equally, the project page shows Choose file. The one you pick is remembered for later releases. To fetch any other file, use the download icon beside it under All files; that choice is not remembered.
 
 ## An install fails
 
@@ -30,7 +30,13 @@ Android may delay background work to save battery. Allow Repo Updater to run wit
 
 ## "Saved entries could not be read"
 
-Some entries in the library file came from a newer version of the app or were damaged. They are left out, and the rest of the library loads. A library file that cannot be read at all is renamed to `library.json.corrupt-<time>` and the app starts empty. Backups sit in the same folder as `library.json.backup-*`.
+Some entries in the library file came from a newer version of the app or were damaged. They are left out, and the rest of the library loads. Backups sit in the same folder as `library.json.backup-*`.
+
+## "Your library file is damaged" or "couldn't be opened"
+
+A damaged library file is renamed to `library.json.corrupt-<time>` in the same folder and the app starts empty. To go back to a backup, quit the app and rename the backup to `library.json`.
+
+A file that another program holds, such as an antivirus, is not damaged. The app leaves it alone, and a banner says that nothing you change is saved until it can open the file. Close the other program, then quit the app and open it again.
 
 ## Where the app keeps its data
 

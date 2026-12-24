@@ -211,9 +211,9 @@ void main() {
 
     await tester.runAsync(() async {
       state.download(p, p.latestRelease!, p.latestRelease!.assets.first);
-      while (state.downloads.of(p.id)?.status != DownloadStatus.running) {
-        await Future<void>.delayed(const Duration(milliseconds: 1));
-      }
+      await until(
+        () => state.downloads.of(p.id)?.status == DownloadStatus.running,
+      );
     });
     state.downloads.of(p.id)!.progress.value = 0.63;
     await tester.pump();
@@ -223,9 +223,7 @@ void main() {
 
     await tester.runAsync(() async {
       state.downloads.cancel(p.id);
-      while (state.downloads.of(p.id) != null) {
-        await Future<void>.delayed(const Duration(milliseconds: 1));
-      }
+      await until(() => state.downloads.of(p.id) == null);
     });
   });
 

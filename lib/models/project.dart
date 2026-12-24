@@ -45,13 +45,14 @@ class Folder {
   /// back.
   final List<String> removed;
 
-  Folder copyWith({String? linkedRef, List<String>? removed}) => Folder(
-    id: id,
-    name: name,
-    source: source,
-    linkedRef: linkedRef ?? this.linkedRef,
-    removed: removed ?? this.removed,
-  );
+  Folder copyWith({String? name, String? linkedRef, List<String>? removed}) =>
+      Folder(
+        id: id,
+        name: name ?? this.name,
+        source: source,
+        linkedRef: linkedRef ?? this.linkedRef,
+        removed: removed ?? this.removed,
+      );
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -184,6 +185,98 @@ class ExtraFile {
       ExtraFile(j['file']! as String, j['tag']! as String);
 }
 
+/// What happens to a project's download once a newer release's is in.
+enum OldReleases {
+  delete('Delete'),
+  keepLast('Keep the last one'),
+  keepAll('Keep all');
+
+  const OldReleases(this.label);
+  final String label;
+}
+
+/// A file of an older release, still on disk after a newer one came in.
+@immutable
+class OldFile {
+  const OldFile(this.file, this.tag, {this.os});
+
+  final String file;
+  final String tag;
+
+  /// The platform it was saved for. Null for the project's main file.
+  final String? os;
+
+  Map<String, Object?> toJson() => {'file': file, 'tag': tag, 'os': os};
+
+  factory OldFile.fromJson(Map<String, Object?> j) => OldFile(
+    j['file']! as String,
+    j['tag']! as String,
+    os: j['os'] as String?,
+  );
+}
+
+/// A program the system lists as installed.
+@immutable
+class InstalledProgram {
+  const InstalledProgram({
+    required this.name,
+    this.version = '',
+    this.folder,
+    this.executable,
+  });
+
+  final String name;
+  final String version;
+  final String? folder;
+  final String? executable;
+
+  /// Its name and version. Many names already hold the version.
+  String get label => name.contains(version) ? name : '$name $version';
+
+  // By value: a list read again holds the same programs as new objects.
+  @override
+  bool operator ==(Object other) =>
+      other is InstalledProgram &&
+      other.name == name &&
+      other.version == version &&
+      other.folder == folder &&
+      other.executable == executable;
+
+  @override
+  int get hashCode => Object.hash(name, version, folder, executable);
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'version': version,
+    'folder': folder,
+    'executable': executable,
+  };
+
+  factory InstalledProgram.fromJson(Map<String, Object?> j) => InstalledProgram(
+    name: j['name']! as String,
+    version: j['version'] as String? ?? '',
+    folder: j['folder'] as String?,
+    executable: j['executable'] as String?,
+  );
+}
+
+/// The version a portable app had before its last install, which left a copy
+/// of it on disk.
+@immutable
+class KeptVersion {
+  const KeptVersion(this.version, {this.program});
+
+  final String version;
+
+  /// The program to open, relative to the app folder with forward slashes.
+  final String? program;
+
+  Map<String, Object?> toJson() => {'version': version, 'program': program};
+
+  factory KeptVersion.fromJson(Map<String, Object?> j) =>
+      KeptVersion(j['version']! as String, program: j['program'] as String?);
+}
+
 /// The installed program a project updates.
 @immutable
 class InstalledApp {
@@ -197,6 +290,9 @@ class InstalledApp {
     this.executable,
     this.shortcuts = const [],
     this.desktop = false,
+    this.candidates = const [],
+    this.unlinked = false,
+    this.kept,
   });
 
   final AppKind kind;
@@ -222,6 +318,18 @@ class InstalledApp {
   /// Whether the user asked for a Desktop shortcut.
   final bool desktop;
 
+  /// The programs that changed during the install, when it can't be told which
+  /// one this is. Nothing is linked till the user says.
+  final List<InstalledProgram> candidates;
+
+  /// The user said it is none of [candidates]: installs link nothing and don't
+  /// ask, until the user picks one after all.
+  final bool unlinked;
+
+  /// Null for installers, and for portable apps last updated before this was
+  /// noted. Its files can have gone since.
+  final KeptVersion? kept;
+
   InstalledApp copyWith({
     String? version,
     String? systemName,
@@ -229,6 +337,8 @@ class InstalledApp {
     String? folder,
     String? executable,
     List<String>? shortcuts,
+    List<InstalledProgram>? candidates,
+    bool? unlinked,
   }) => InstalledApp(
     kind: kind,
     type: type,
@@ -239,6 +349,9 @@ class InstalledApp {
     executable: executable ?? this.executable,
     shortcuts: shortcuts ?? this.shortcuts,
     desktop: desktop,
+    candidates: candidates ?? this.candidates,
+    unlinked: unlinked ?? this.unlinked,
+    kept: kept,
   );
 
   Map<String, Object?> toJson() => {
@@ -251,6 +364,10 @@ class InstalledApp {
     'executable': executable,
     'shortcuts': shortcuts,
     'desktop': desktop,
+    if (candidates.isNotEmpty)
+      'candidates': [for (final c in candidates) c.toJson()],
+    if (unlinked) 'unlinked': true,
+    'kept': ?kept?.toJson(),
   };
 
   factory InstalledApp.fromJson(Map<String, Object?> j) => InstalledApp(
@@ -259,13 +376,21 @@ class InstalledApp {
     version: j['version']! as String,
     systemName: j['systemName'] as String?,
     systemVersion: j['systemVersion'] as String?,
-    // Saved in quotes before the registry reader dropped them.
+    // A saved library can hold the path in quotes.
     folder: (j['folder'] as String?)?.replaceAll('"', ''),
     executable: j['executable'] as String?,
     shortcuts: [
       for (final s in j['shortcuts'] as List? ?? const []) s as String,
     ],
     desktop: j['desktop'] as bool? ?? false,
+    candidates: [
+      for (final c in j['candidates'] as List? ?? const [])
+        InstalledProgram.fromJson((c as Map).cast<String, Object?>()),
+    ],
+    unlinked: j['unlinked'] == true,
+    kept: j['kept'] == null
+        ? null
+        : KeptVersion.fromJson((j['kept'] as Map).cast<String, Object?>()),
   );
 }
 
@@ -300,6 +425,8 @@ class Project {
     this.checkedFile,
     this.platforms,
     this.extraFiles = const {},
+    this.oldReleases,
+    this.oldFiles = const [],
     this.releaseDates = const {},
   });
 
@@ -378,6 +505,19 @@ class Project {
   /// [downloadedFile], the only ones the app may later archive or delete.
   final Map<String, ExtraFile> extraFiles;
 
+  /// What happens to its older releases. Null uses the global setting.
+  final OldReleases? oldReleases;
+
+  /// Files of its older releases, the last one replaced first.
+  final List<OldFile> oldFiles;
+
+  /// The releases with a file on disk, by tag.
+  Set<String> get savedTags => {
+    ?downloadedTag,
+    for (final f in extraFiles.values) f.tag,
+    for (final f in oldFiles) f.tag,
+  };
+
   /// When each release a check found came out, by tag, so the releases this
   /// project holds (seen, downloaded, installed) can be put in date order.
   final Map<String, DateTime> releaseDates;
@@ -422,10 +562,12 @@ class Project {
     InstalledApp? app,
     List<String>? platforms,
     Map<String, ExtraFile>? extraFiles,
+    OldReleases? oldReleases,
+    List<OldFile>? oldFiles,
     Map<String, DateTime>? releaseDates,
-    bool unlink = false,
     bool forgetDownload = false,
     bool useDefaultPlatforms = false,
+    bool useDefaultOldReleases = false,
   }) => Project(
     id: id,
     host: host,
@@ -439,7 +581,7 @@ class Project {
     folderIds: folderIds ?? this.folderIds,
     namedByOwner: namedByOwner ?? this.namedByOwner,
     latestRelease: latestRelease,
-    app: unlink ? null : app ?? this.app,
+    app: app ?? this.app,
     seenVersion: seenVersion ?? this.seenVersion,
     notifiedTag: notifiedTag ?? this.notifiedTag,
     autoDownload: autoDownload ?? this.autoDownload,
@@ -459,6 +601,8 @@ class Project {
     checkedFile: checkedFile ?? this.checkedFile,
     platforms: useDefaultPlatforms ? null : platforms ?? this.platforms,
     extraFiles: extraFiles ?? this.extraFiles,
+    oldReleases: useDefaultOldReleases ? null : oldReleases ?? this.oldReleases,
+    oldFiles: oldFiles ?? this.oldFiles,
     releaseDates: releaseDates ?? this.releaseDates,
   );
 
@@ -504,6 +648,8 @@ class Project {
     checkedFile: checkedFile,
     platforms: platforms,
     extraFiles: extraFiles,
+    oldReleases: oldReleases,
+    oldFiles: oldFiles,
     releaseDates: releaseDates,
   );
 
@@ -536,6 +682,8 @@ class Project {
     'checkedFile': checkedFile,
     'platforms': platforms,
     'extraFiles': {for (final e in extraFiles.entries) e.key: e.value.toJson()},
+    'oldReleases': oldReleases?.name,
+    'oldFiles': [for (final f in oldFiles) f.toJson()],
     'releaseDates': {
       for (final e in releaseDates.entries)
         e.key: e.value.toUtc().toIso8601String(),
@@ -588,6 +736,11 @@ class Project {
       downloadOnly: j['downloadOnly'] as bool? ?? false,
       checkedFile: j['checkedFile'] as String?,
       platforms: j['platforms'] == null ? null : strings('platforms'),
+      oldReleases: OldReleases.values.asNameMap()[j['oldReleases']],
+      oldFiles: [
+        for (final f in j['oldFiles'] as List? ?? const [])
+          OldFile.fromJson((f as Map).cast()),
+      ],
       extraFiles: {
         for (final MapEntry(:key, :value)
             in (j['extraFiles'] as Map? ?? const {}).entries)
