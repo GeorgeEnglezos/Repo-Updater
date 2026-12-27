@@ -1,0 +1,278 @@
+name: Build
+
+# Release: create a GitHub release with a tag like v1.2.0. Every platform
+# builds that tag and uploads its file to the release as soon as it's ready.
+# Rebuild: Run workflow with the release's tag and a platform; the new file
+# replaces the old one, without running analyze and tests again. With no tag
+# it's a test build, kept as run artifacts.
+# Not on every push: macOS runner minutes cost ten times more on a private repository.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, like v1.2.0. Empty for a test build.
+        required: false
+      platform:
+        description: Platform to build
+        type: choice
+        options: [all, windows, linux, macos, android]
+        default: all
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FLUTTER_VERSION: '3.41.1'
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  check:
+    # Windows: some tests cover Windows-only installs (MSI) and fail on Linux.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      args: ${{ steps.args.outputs.args }}
+    steps:
+      # One build number for every platform, and the version from the tag.
+      - id: args
+        run: |
+          args="--dart-define=BUILD=$(date +%y%m%d%H%M)"
+          if [ -n "$TAG" ]; then
+            [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
+              { echo "::error::Tag $TAG isn't a version like v1.2.0"; exit 1; }
+            args="$args --build-name=${BASH_REMATCH[1]} --dart-define=VERSION=${BASH_REMATCH[1]}"
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+      # A rebuild skips analyze and tests: the release already passed them.
+      - if: ${{ !inputs.tag }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: ${{ !inputs.tag }}
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Analyze and test
+        if: ${{ !inputs.tag }}
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  # Each platform job may upload to the release. Only the upload step gets the
+  # token: checkout doesn't keep it, so the build steps never see it.
+  windows:
+    needs: check
+    if: contains(fromJSON('["all", "windows"]'), inputs.platform || 'all')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    # A newer build of the same tag cancels this one.
+    concurrency:
+      group: windows-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Build
+        env:
+          ARGS: ${{ needs.check.outputs.args }}
+        run: |
+          flutter pub get
+          flutter build windows --release $ARGS
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /O"$PWD\dist" windows\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive build\windows\x64\runner\Release\* dist\repo-updater-windows.zip
+      - name: Upload to release
+        if: env.TAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
+      - if: ${{ !env.TAG }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/
+
+  linux:
+    needs: check
+    if: contains(fromJSON('["all", "linux"]'), inputs.platform || 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: linux-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ninja-build pkg-config libgtk-3-dev \
+            libsecret-1-dev libayatana-appindicator3-dev
+      - name: Build
+        env:
+          ARGS: ${{ needs.check.outputs.args }}
+        run: |
+          flutter pub get
+          flutter build linux --release $ARGS
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf dist/repo-updater-linux-x64.tar.gz -C build/linux/x64/release/bundle .
+      - name: Upload to release
+        if: env.TAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
+      - if: ${{ !env.TAG }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist/
+
+  macos:
+    needs: check
+    if: contains(fromJSON('["all", "macos"]'), inputs.platform || 'all')
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: macos-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Build
+        env:
+          ARGS: ${{ needs.check.outputs.args }}
+        run: |
+          flutter pub get
+          flutter build macos --release $ARGS
+      - name: Package
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent build/macos/Build/Products/Release/repo_updater.app dist/repo-updater-macos.zip
+      - name: Upload to release
+        if: env.TAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
+      - if: ${{ !env.TAG }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: dist/
+
+  android:
+    needs: check
+    if: contains(fromJSON('["all", "android"]'), inputs.platform || 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: android-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      # Every release needs the same key, or Android refuses to update the app.
+      # How to make the secrets is in Docs/CODEBASE_REFERENCE.md.
+      - name: Get the signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$PASSWORD" ]; then
+            [ -z "$TAG" ] ||
+              { echo "::error::A release needs the ANDROID_KEYSTORE and ANDROID_KEY_PASSWORD secrets"; exit 1; }
+            echo "::warning::No signing key: this test build can't update an installed release"
+            exit 0
+          fi
+          # -i skips the Windows line ending a piped secret can have. A backslash
+          # is an escape character in a .properties file, so it's doubled.
+          base64 -di <<< "$KEYSTORE" > "$RUNNER_TEMP/release.jks"
+          printf 'storeFile=%s\npassword=%s\n' "$RUNNER_TEMP/release.jks" "${PASSWORD//\\/\\\\}" > android/key.properties
+      - name: Build
+        env:
+          ARGS: ${{ needs.check.outputs.args }}
+        run: |
+          flutter pub get
+          flutter build apk --release $ARGS
+          mkdir -p dist
+          mv build/app/outputs/flutter-apk/app-release.apk dist/repo-updater-android.apk
+      # A tag from before the signing key builds without errors, but with a debug key.
+      - name: Check the APK's key
+        if: env.TAG
+        env:
+          PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          key=$(keytool -exportcert -keystore "$RUNNER_TEMP/release.jks" -alias repo-updater -storepass:env PASSWORD | sha256sum | cut -d ' ' -f 1)
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          certs=$("$apksigner" verify --print-certs dist/repo-updater-android.apk)
+          echo "$certs"
+          [[ "$certs" == *"SHA-256 digest: $key"* ]] ||
+            { echo "::error::The APK isn't signed with the release key"; exit 1; }
+      - name: Upload to release
+        if: env.TAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
+      - if: ${{ !env.TAG }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: dist/
