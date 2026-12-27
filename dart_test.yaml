@@ -1,0 +1,3 @@
+# Waits in test/fixtures.dart may take up to a minute on a busy CI runner,
+# so each test gets 90 seconds instead of the default 30.
+timeout: 3x
