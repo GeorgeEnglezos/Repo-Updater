@@ -278,7 +278,7 @@ void main() {
     await settle(tester);
     gate.complete();
     await tester.pumpAndSettle();
-    expect(state.projects, hasLength(12));
+    expect(state.projects, hasLength(4));
   });
 
   testWidgets('Escape leaves the wizard open, with its links and its add', (

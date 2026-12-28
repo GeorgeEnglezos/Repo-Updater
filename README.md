@@ -44,6 +44,16 @@ Download the file for your platform from [Releases](../../releases):
 | Linux | `repo-updater-linux-x64.tar.gz` |
 | Android | `repo-updater-android.apk` |
 
+#### Opening it on a Mac
+
+Apple hasn't checked (notarized) this app, so macOS blocks it the first time. To open it:
+
+1. Unzip `repo-updater-macos.zip`, move the app to **Applications** and open it. Close the warning that appears.
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. Press **Open Anyway** beside the message about Repo Updater, then confirm.
+
+You may have to do this again after an update. [Apple's guide](https://support.apple.com/en-us/102445) explains the warning.
+
 ### First run
 
 A short setup walks you through connecting GitHub and adding projects.
@@ -160,9 +170,10 @@ Report bugs in [Issues](../../issues) with steps to reproduce. Feature ideas and
 
 ## Credits
 
-- The Git logo on the app icon is by [Jason Long](https://twitter.com/jasonlong), licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
 - [Fira Sans and Fira Code](https://github.com/mozilla/Fira) fonts, under the SIL Open Font License
 
 ## License
 
 [MIT](LICENSE)
+
+Repo Updater is an independent project. It isn't affiliated with or endorsed by Git, GitHub, GitLab or Codeberg, whose names are trademarks of their owners.

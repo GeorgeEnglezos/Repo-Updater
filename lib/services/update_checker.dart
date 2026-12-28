@@ -6,10 +6,12 @@ import 'hosts.dart';
 import 'maturity.dart';
 import 'repo_ref.dart';
 
-/// Runs [work] on every item, up to 12 requests at once to each big host
-/// (GitHub, GitLab, Codeberg) and 4 to each self-hosted server, and hands
-/// each answer to [done] in list order, so callers see the same order as
-/// one at a time. [work] gets the item's position and the item.
+/// How many requests go to one server at once. GitHub asks for few.
+const _atOnce = 4;
+
+/// Runs [work] on every item, up to [_atOnce] at a time for each server, and
+/// hands each answer to [done] in list order, so callers see the same order
+/// as one at a time. [work] gets the item's position and the item.
 Future<void> byHost<T, R>(
   List<T> items, {
   required RepoRef Function(T item) ref,
@@ -17,12 +19,10 @@ Future<void> byHost<T, R>(
   required void Function(int i, R result) done,
 }) async {
   final queues = <String, Queue<int>>{};
-  final atOnce = <String, int>{};
   for (final (i, item) in items.indexed) {
     final r = ref(item);
     final key = r.server ?? r.host.name;
     (queues[key] ??= Queue()).add(i);
-    atOnce[key] = r.server == null ? 12 : 4;
   }
   final answers = List<(R,)?>.filled(items.length, null);
   var next = 0;
@@ -46,8 +46,8 @@ Future<void> byHost<T, R>(
   }
 
   await Future.wait([
-    for (final MapEntry(:key, value: queue) in queues.entries)
-      for (var w = 0; w < atOnce[key]!; w++) worker(queue),
+    for (final queue in queues.values)
+      for (var w = 0; w < _atOnce; w++) worker(queue),
   ]);
 }
 

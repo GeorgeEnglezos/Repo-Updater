@@ -67,12 +67,12 @@ void main() {
     expect(state.hasFileFor(p, rel('v1', age, ['app-arm64.apk'])), isTrue);
   });
 
-  test('pasted links are asked 12 at once and kept in paste order', () async {
+  test('pasted links are asked 4 at once and kept in paste order', () async {
     final names = [for (var i = 0; i < 30; i++) 'r$i'];
     final host = CountingHost({for (final n in names) n: repoInfo([])});
     final state = stateWith(host: host);
     final report = await state.addLinks(names.map((n) => 'me/$n').join('\n'));
-    expect(host.peak, 12);
+    expect(host.peak, 4);
     expect(report.added, names);
     expect([for (final p in state.projects) p.name], names);
   });

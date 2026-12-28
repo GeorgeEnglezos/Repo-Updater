@@ -1165,7 +1165,7 @@ void main() {
     expect(asked, hasLength(3));
   });
 
-  // Checks run 12 at once, so one refusal must not fail the others that
+  // Checks run 4 at once, so one refusal must not fail the others that
   // went out with the same sign-in.
   group('requests in flight together', () {
     const a = RepoRef(Host.github, 'acme', 'one');

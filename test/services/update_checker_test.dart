@@ -212,7 +212,7 @@ void main() {
   );
 
   test('a rate limit stops further requests to that host', () async {
-    // The first 12 go out together; the limit stops the rest.
+    // The first 4 go out together; the limit stops the rest.
     final names = [for (var i = 0; i < 20; i++) 'r$i'];
     final host = FakeHost(
       {
@@ -224,12 +224,12 @@ void main() {
     final results = await checker(
       host,
     ).checkAll([for (final n in names) fixtureProject(n)]);
-    expect(host.asked, names.take(12));
+    expect(host.asked, names.take(4));
     expect(results.first.error?.kind, HostErrorKind.rateLimited);
     // Those already on their way keep their own answers.
-    expect(results.skip(1).take(11).map((r) => r.error), everyElement(isNull));
+    expect(results.skip(1).take(3).map((r) => r.error), everyElement(isNull));
     expect(
-      results.skip(12).map((r) => r.error?.kind),
+      results.skip(4).map((r) => r.error?.kind),
       everyElement(HostErrorKind.rateLimited),
     );
     expect(
@@ -392,8 +392,7 @@ void main() {
     expect(seen, [1, 2]);
   });
 
-  test('a round asks 12 at once of a big host and 4 of a self-hosted one, '
-      'and answers in order', () async {
+  test('a round asks 4 at once of each server and answers in order', () async {
     final names = [for (var i = 0; i < 30; i++) 'r$i'];
     final info = {for (final n in names) n: repoInfo([])};
     final github = CountingHost(info);
@@ -417,7 +416,7 @@ void main() {
       hosts: {Host.github: github, Host.forgejo: own},
       clock: () => fixedNow,
     ).checkAll(projects, onResult: (r) => heard.add(r.project.id));
-    expect(github.peak, 12);
+    expect(github.peak, 4);
     expect(own.peak, 4);
     expect(
       [for (final r in results) r.project.id],
@@ -433,8 +432,8 @@ void main() {
       checker(host).checkAll([for (final n in names) fixtureProject(n)]),
       throwsStateError,
     );
-    // Only the rest of the first 12, already on their way.
-    expect(host.asked, names.skip(1).take(11));
+    // Only the rest of the first 4, already on their way.
+    expect(host.asked, names.skip(1).take(3));
   });
 
   test('a rate limit does not mark paused projects as failed', () async {

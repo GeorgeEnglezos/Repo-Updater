@@ -79,8 +79,8 @@ void main() {
     testWidgets('the window stays, with the links back in the box', (
       tester,
     ) async {
-      // 12 go out at once, so Stop keeps back the last 2 of 14.
-      final names = [for (var i = 0; i < 14; i++) 'r$i'];
+      // 4 go out at once, so Stop keeps back the last 2 of 6.
+      final names = [for (var i = 0; i < 6; i++) 'r$i'];
       final gate = Completer<void>();
       final state = _adder(
         host: SlowHost(gate, {
@@ -102,10 +102,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final field = tester.widget<TextField>(find.byType(TextField));
-      expect(
-        field.controller!.text,
-        'github.com/acme/r12\ngithub.com/acme/r13',
-      );
+      expect(field.controller!.text, 'github.com/acme/r4\ngithub.com/acme/r5');
       expect(find.text('Stopped. 2 links were not tried.'), findsOneWidget);
     });
   });

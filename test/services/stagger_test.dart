@@ -59,8 +59,8 @@ void main() {
       final fail = {
         'r0': HostError(HostErrorKind.rateLimited, 'limit', resetAt: reset),
       };
-      // 12 go out at once, so the limit on r0 stops the last two of 14.
-      final many = [for (var i = 0; i < 14; i++) 'r$i'];
+      // 4 go out at once, so the limit on r0 stops the last two of 6.
+      final many = [for (var i = 0; i < 6; i++) 'r$i'];
       final host = FakeHost({
         for (final n in many) n: repoInfo([rel('v1', Duration.zero)]),
       }, fail: fail);
@@ -77,7 +77,7 @@ void main() {
 
       now = reset;
       await state.resumeLimited();
-      expect(host.asked, ['r0', 'r12', 'r13']);
+      expect(host.asked, ['r0', 'r4', 'r5']);
       for (final id in ids) {
         expect(state.errorFor(id), isNull);
       }
