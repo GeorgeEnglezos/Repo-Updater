@@ -294,7 +294,10 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.text('WDJB-MJHT'), findsOneWidget);
-        expect(find.text('Waiting for you to approve...'), findsOneWidget);
+        expect(
+          find.text('Waiting for your approval on GitHub...'),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
 
         await tester.pump(const Duration(seconds: 5));
@@ -356,7 +359,7 @@ void main() {
       await tester.tap(rowButton('Connect').first);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      await tester.tap(find.textContaining('Use a token instead'));
+      await tester.tap(find.textContaining('Use a token'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 6));
       await tester.pump(const Duration(milliseconds: 400));

@@ -84,9 +84,7 @@ Future<AppState> _loadState(
     readCliToken: readGhToken,
     accountStore: const AccountStore(),
     checkToken: (host, token) => checkToken(client, host, token),
-    githubSignIn: githubClientId.isEmpty
-        ? null
-        : GitHubSignIn(client, githubClientId),
+    githubSignIn: GitHubSignIn(client, githubClientId),
     defaultDownloadRoot: library.downloads,
     checkerFor: (s) => UpdateChecker(
       hosts: {

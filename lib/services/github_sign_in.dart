@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 /// Repo Updater's OAuth app on GitHub. Not a secret: the code sign-in has
-/// none. While empty, connecting GitHub asks for a token instead.
-const githubClientId = '';
+/// none.
+const githubClientId = 'Ov23liwEydMGIehzz5Dv';
 
 /// What the user types on GitHub, and what the app asks about it.
 class SignInCode {

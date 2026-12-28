@@ -93,7 +93,10 @@ class _GitHubCodeDialogState extends State<GitHubCodeDialog> {
           ),
           FilledButton(onPressed: _run, child: const Text('Get a new code')),
         ] else ...[
-          const Text('Enter this code on GitHub and approve Repo Updater.'),
+          const Text(
+            'Connecting lets Repo Updater check more projects per hour and '
+            'import your stars. Paste this code on GitHub, then approve.',
+          ),
           Container(
             padding: const EdgeInsets.symmetric(vertical: UiSpace.xl),
             alignment: Alignment.center,
@@ -129,7 +132,7 @@ class _GitHubCodeDialogState extends State<GitHubCodeDialog> {
                         ? 'Getting a code...'
                         : _connecting
                         ? 'Approved. Connecting...'
-                        : 'Waiting for you to approve...',
+                        : 'Waiting for your approval on GitHub...',
                     style: t.caption,
                   ),
                 ),
@@ -146,9 +149,10 @@ class _GitHubCodeDialogState extends State<GitHubCodeDialog> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Read-only, public projects', style: t.label),
+              Text('Repo Updater can only read public info', style: t.label),
               Text(
-                'The sign-in is stored on this device only.',
+                "It can't see your private projects or change anything on "
+                'GitHub. Your sign-in is saved only on this device.',
                 style: t.caption,
               ),
             ],
@@ -159,7 +163,7 @@ class _GitHubCodeDialogState extends State<GitHubCodeDialog> {
     const title = 'Connect GitHub';
     final useToken = TextButton(
       onPressed: _connecting ? null : () => Navigator.pop(context, true),
-      child: const Text('Use a token instead (private projects)'),
+      child: const Text('Need private projects? Use a token'),
     );
     return PopScope(
       canPop: !_connecting,
