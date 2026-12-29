@@ -41,7 +41,7 @@ Download the file for your platform from [Releases](../../releases):
 |----------|------|
 | Windows | `repo-updater-setup.exe` (installer) or `repo-updater-windows.zip` (portable) |
 | macOS | `repo-updater-macos.zip` |
-| Linux | `repo-updater-linux-x64.tar.gz` |
+| Linux | `repo-updater-linux-x86_64.AppImage` (single file) or `repo-updater-linux-x64.tar.gz` (unpack and run `install.sh`) |
 | Android | `repo-updater-android.apk` |
 
 #### Opening it on a Mac
@@ -53,6 +53,12 @@ Apple hasn't checked (notarized) this app, so macOS blocks it the first time. To
 3. Press **Open Anyway** beside the message about Repo Updater, then confirm.
 
 You may have to do this again after an update. [Apple's guide](https://support.apple.com/en-us/102445) explains the warning.
+
+#### Installing on Linux
+
+The AppImage is one file: mark it executable (`chmod +x repo-updater-linux-x86_64.AppImage`, or Properties > Permissions in your file manager) and run it. It needs no install.
+
+The tarball unpacks into a `repo-updater` folder. Run `./install.sh` inside it to install for your user, without sudo: the app goes to `~/.local/opt/repo-updater`, with a `repo-updater` command in `~/.local/bin`, an app menu entry and an icon. Run it again from a newer tarball to upgrade; it prints the uninstall command at the end. You can also skip the install and run `./repo_updater` from the folder.
 
 ### First run
 

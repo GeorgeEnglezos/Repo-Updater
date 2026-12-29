@@ -13,7 +13,8 @@ lib/
 ├── theme/             # Colors, text styles, sizes, spacing, layout widths; light and OLED themes
 └── widgets/           # Reusable UI: project cards, menus, setting rows, dialogs
 test/                  # Unit and widget tests, mirroring lib/
-windows/ linux/ macos/ android/   # Platform runners; windows/installer.iss is the Inno Setup script
+windows/ linux/ macos/ android/   # Platform runners; windows/installer.iss is the Inno Setup script,
+                                  # linux/packaging/ has the Linux .desktop file and install.sh
 ```
 
 ## Layers
@@ -87,7 +88,7 @@ Tests use fakes for the network and the platform plugins, and real files in the 
 
 ## Release builds
 
-`build.bat` and `build.sh` build the desktop app for the current OS plus the Android APK, with `--dart-define=BUILD=<yyMMddHHmm>` as the build number shown in the app. What they need installed is in the [README](../README.md#building-from-source). `.github/workflows/build.yml` builds every platform on GitHub Actions when a release is published with a tag like `v1.2.0`, takes the app's version from the tag and attaches the files to the release. Run by hand, it rebuilds a release's files, or makes a test build when no tag is given.
+`build.bat` and `build.sh` build the desktop app for the current OS plus the Android APK, with `--dart-define=BUILD=<yyMMddHHmm>` as the build number shown in the app. What they need installed is in the [README](../README.md#building-from-source). `.github/workflows/build.yml` builds every platform on GitHub Actions when a release is published with a tag like `v1.2.0`, takes the app's version from the tag and attaches the files to the release. On Linux it makes the tarball (the bundle plus `linux/packaging/`, unpacking into one `repo-updater/` folder) and an AppImage of the same bundle with [appimagetool](https://github.com/AppImage/appimagetool), pinned by version and checksum. Run by hand, it rebuilds a release's files, or makes a test build when no tag is given.
 
 ### Android signing key
 
