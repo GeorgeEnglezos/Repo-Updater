@@ -1656,6 +1656,9 @@ class InstallService extends ChangeNotifier {
       // With its question open, it waits for a person, who may take any time.
       package = await (job.unattended ? run.timeout(_silentLimit) : run);
     } on PlatformException catch (e) {
+      // The app is in use and updating it would close it. Nobody asked for
+      // this install, so it waits, and the next check tries again.
+      if (e.code == 'busy') return _drop(job);
       throw _apkFailure(e);
     } on TimeoutException {
       // Android never answered: it waits for the user like one it asks about.
@@ -1670,9 +1673,7 @@ class InstallService extends ChangeNotifier {
       }
       // Left as it was, ready to install, for the user to start.
       _asksFor.add(r.file);
-      _jobs.remove(r.projectId);
-      notifyListeners();
-      return _pump();
+      return _drop(job);
     }
     _finished(
       job,
@@ -1681,6 +1682,13 @@ class InstallService extends ChangeNotifier {
         package == '' ? null : InstalledProgram(name: '$package'),
       ),
     );
+  }
+
+  /// Forgets [job] with no result: its file stays ready to install.
+  void _drop(InstallJob job) {
+    _jobs.remove(job.request.projectId);
+    notifyListeners();
+    _pump();
   }
 
   /// Why Android turned an APK down, from the status the plugin names.

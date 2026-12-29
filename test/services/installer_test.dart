@@ -1960,6 +1960,21 @@ void main() {
       expect(await s.updatesSilently(file: file), isFalse);
     });
 
+    test('with no one watching, an app in use is left alone and tried again '
+        'later', () async {
+      InstallFailure? told;
+      final s = android(answer: PlatformException(code: 'busy'))
+        ..onUnwatchedFailure = (_, f) => told = f;
+      final file = download('a.apk');
+
+      s.start(apk(), watched: false);
+      await until(() => s.of('a') == null);
+
+      expect(told, isNull);
+      expect(s.active, isFalse, reason: 'the next installer may run');
+      expect(await s.updatesSilently(file: file), isTrue);
+    });
+
     test('a watched install Android could not ask about fails', () async {
       final s = android(answer: null);
 

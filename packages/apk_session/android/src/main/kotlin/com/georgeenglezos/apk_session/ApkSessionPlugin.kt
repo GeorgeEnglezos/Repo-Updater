@@ -109,7 +109,9 @@ class ApkSessionPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
     /**
      * Answers the app's package once it is installed, or null when Android
      * wants a confirmation that [ask] forbids, or that no screen can show.
-     * Anything else is an error named after Android's status.
+     * Anything else is an error named after Android's status, or "busy" when
+     * nobody asked for the install and the app is in use: updating it would
+     * close it.
      */
     private fun install(path: String, ask: Boolean, result: MethodChannel.Result) {
         val installer = context.packageManager.packageInstaller
@@ -120,8 +122,8 @@ class ApkSessionPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                 val file = File(path)
                 val params = SessionParams(SessionParams.MODE_FULL_INSTALL)
                 params.setSize(file.length())
-                context.packageManager.getPackageArchiveInfo(path, 0)?.packageName
-                    ?.let(params::setAppPackageName)
+                val name = context.packageManager.getPackageArchiveInfo(path, 0)?.packageName
+                name?.let(params::setAppPackageName)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     params.setRequireUserAction(SessionParams.USER_ACTION_NOT_REQUIRED)
                 }
@@ -131,14 +133,56 @@ class ApkSessionPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                         file.inputStream().use { it.copyTo(out) }
                         session.fsync(out)
                     }
-                    waiting[id] = { status -> main.post { onStatus(id, ask, status, result) } }
-                    session.commit(statusSender(id))
                 }
+                val commit = {
+                    waiting[id] = { status -> main.post { onStatus(id, ask, status, result) } }
+                    installer.openSession(id).use { it.commit(statusSender(id)) }
+                }
+                if (ask || name == null || !whenIdle(installer, name, id, commit, result)) commit()
             } catch (e: Exception) {
                 waiting.remove(id)
                 abandon(id)
                 main.post { result.error("failed", e.message, null) }
             }
+        }
+    }
+
+    /**
+     * Android 14 and later: runs [commit] only if the app is not in use, and
+     * answers "busy" if it is. Checked after the copy, so little time passes
+     * before the install. False where Android cannot tell: older versions,
+     * and an app this one did not install, which Android asks about anyway.
+     */
+    private fun whenIdle(
+        installer: PackageInstaller,
+        name: String,
+        id: Int,
+        commit: () -> Unit,
+        result: MethodChannel.Result,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        return try {
+            installer.checkInstallConstraints(
+                listOf(name),
+                PackageInstaller.InstallConstraints.GENTLE_UPDATE,
+                context.mainExecutor,
+            ) { idle ->
+                try {
+                    if (idle.areAllConstraintsSatisfied()) {
+                        commit()
+                    } else {
+                        abandon(id)
+                        result.error("busy", null, null)
+                    }
+                } catch (e: Exception) {
+                    waiting.remove(id)
+                    abandon(id)
+                    result.error("failed", e.message, null)
+                }
+            }
+            true
+        } catch (e: SecurityException) {
+            false
         }
     }
 
