@@ -23,8 +23,8 @@ const windowNote =
 
 /// What Auto-install can do on a phone: Android decides, update by update.
 const androidAutoNote =
-    'Updates without asking where Android allows it: on Android 12 and '
-    'later, for apps Repo Updater installed. Other updates wait for you.';
+    'Updates on its own on Android 14 and later, for apps Repo Updater '
+    'installed, while the app is not in use. Other updates wait for you.';
 
 /// Why an app with Auto-install on is still asked about.
 const androidOnceNote =

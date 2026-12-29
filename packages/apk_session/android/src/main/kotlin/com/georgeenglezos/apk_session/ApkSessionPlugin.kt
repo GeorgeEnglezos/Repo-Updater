@@ -83,14 +83,18 @@ class ApkSessionPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
     }
 
     /**
-     * Whether Android may take an update of this app with no confirmation: on
-     * Android 12 and later, for an app this one installed last. Android
-     * decides for good when the session is committed, where the app's target
-     * version and a retry within 30 seconds count too.
+     * Whether an update of this app may go in with nobody there: on Android
+     * 14 and later, for an app this one installed last. Android 12 and 13
+     * take such an update without a confirmation too, but cannot tell whether
+     * the app is in use, and updating it closes it, so there it waits for the
+     * user. Android decides for good when the session is committed, where the
+     * app's target version and a retry within 30 seconds count too.
      */
     private fun silent(named: String?, file: String?): Boolean {
         val pm = context.packageManager
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !pm.canRequestPackageInstalls()) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            !pm.canRequestPackageInstalls()
+        ) {
             return false
         }
         val name = named ?: file?.let { pm.getPackageArchiveInfo(it, 0)?.packageName }

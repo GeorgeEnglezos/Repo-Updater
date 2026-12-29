@@ -36,8 +36,8 @@ enum AutoMethod {
   msi('MSI installers', 'Windows .msi packages.'),
   apk(
     'App updates',
-    'On Android 12 and later, for apps Repo Updater installed. Android '
-        'still asks about any other, and those wait for you.',
+    'On Android 14 and later, for apps Repo Updater installed that are not '
+        'in use. Other updates wait for you.',
   );
 
   const AutoMethod(this.label, this.note);
