@@ -72,6 +72,11 @@ set_target_properties(${BINARY_NAME}
 )
 
 
+# path_provider_android pulls in the jni package, whose Linux build links a
+# libdartjni.so against whatever JDK the build machine has. Nothing uses JNI on
+# Linux, so the JDK stays hidden and the library is left out of the bundle.
+set(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE)
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)

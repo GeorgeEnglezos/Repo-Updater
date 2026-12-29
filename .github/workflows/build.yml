@@ -148,8 +148,32 @@ jobs:
           flutter build linux --release $ARGS
       - name: Package
         run: |
-          mkdir -p dist
-          tar -czf dist/repo-updater-linux-x64.tar.gz -C build/linux/x64/release/bundle .
+          pkg=linux/packaging
+          icon=macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png
+          mkdir -p dist stage/AppDir
+          # The tarball unpacks into one repo-updater/ folder, with install.sh beside the app.
+          cp -r build/linux/x64/release/bundle stage/repo-updater
+          cp $pkg/repo-updater.desktop $pkg/install.sh stage/repo-updater/
+          cp $icon stage/repo-updater/repo-updater.png
+          tar -czf dist/repo-updater-linux-x64.tar.gz -C stage repo-updater
+          # The AppImage is the same bundle with AppRun, the .desktop file and the icon at its root.
+          cp -r build/linux/x64/release/bundle/. stage/AppDir/
+          cp $pkg/repo-updater.desktop stage/AppDir/
+          cp $icon stage/AppDir/repo-updater.png
+          ln -s repo_updater stage/AppDir/AppRun
+          ln -s repo-updater.png stage/AppDir/.DirIcon
+      # appimagetool and the runtime it embeds are pinned by version and checksum, like
+      # the actions above. --appimage-extract-and-run: the runner may have no FUSE.
+      - name: Make the AppImage
+        run: |
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c <<EOF
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime
+          EOF
+          chmod +x appimagetool
+          ./appimagetool --appimage-extract-and-run --runtime-file runtime stage/AppDir dist/repo-updater-linux-x86_64.AppImage
       - name: Upload to release
         if: env.TAG
         env:

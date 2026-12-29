@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Repo Updater
+Comment=Keeps apps from GitHub releases up to date
+Exec=repo-updater
+Icon=repo-updater
+Categories=Utility;
+Terminal=false
+StartupWMClass=com.georgeenglezos.repo_updater
