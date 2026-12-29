@@ -33,7 +33,12 @@ enum AutoMethod {
   portable('Portable apps', 'Zip archives and AppImages, unpacked in place.'),
   inno('Inno Setup installers', 'A common kind of setup .exe.'),
   nsis('NSIS installers', 'Another common kind of setup .exe.'),
-  msi('MSI installers', 'Windows .msi packages.');
+  msi('MSI installers', 'Windows .msi packages.'),
+  apk(
+    'App updates',
+    'On Android 12 and later, for apps Repo Updater installed. Android '
+        'still asks about any other, and those wait for you.',
+  );
 
   const AutoMethod(this.label, this.note);
   final String label;
@@ -47,14 +52,16 @@ enum AutoMethod {
           InstallerType.inno => inno,
           InstallerType.nsis => nsis,
           InstallerType.msi => msi,
+          InstallerType.apk => apk,
           _ => null,
         };
 
   /// The ones that can happen on [os]: the installers are Windows only, and
-  /// a macOS app, a package or an APK always needs a person.
+  /// a macOS app or a package always needs a person.
   static List<AutoMethod> on(String os) => switch (os) {
-    Os.windows => values,
+    Os.windows => const [portable, inno, nsis, msi],
     Os.linux => const [portable],
+    Os.android => const [apk],
     _ => const [],
   };
 }

@@ -1366,4 +1366,153 @@ void main() {
       }
     });
   });
+
+  group('on Android', () {
+    const apk = Asset(fileName: 'app.apk', sizeBytes: 3, url: 'https://dl/a');
+    const mine = InstalledApp(
+      kind: AppKind.installer,
+      type: InstallerType.apk,
+      version: 'v1',
+      systemName: 'org.app',
+    );
+    late List<String> calls;
+
+    /// [silent] is whether Android would update without asking, and [answer]
+    /// what it then says: the package, or null when it wanted to ask.
+    AppState phone(
+      Project project, {
+      bool silent = true,
+      Object? answer = 'org.app',
+      bool background = false,
+    }) {
+      asAndroid();
+      calls = [];
+      return stateWith(
+        background: background,
+        downloads: DownloadService(
+          newClient: () => MockClient.streaming(
+            (_, _) async =>
+                http.StreamedResponse(Stream.value([97, 98, 99]), 200),
+          ),
+        ),
+        installs: InstallService(
+          os: 'android',
+          android: (method, [argument]) async {
+            calls.add(method);
+            return switch (method) {
+              'silent' => silent,
+              'install' => answer,
+              _ => true,
+            };
+          },
+        ),
+        data: LibraryData(projects: [project]),
+      );
+    }
+
+    Project downloaded({InstalledApp? app = mine}) => _project(
+      dir,
+      app: app,
+      assets: const [apk],
+      downloaded: file('app.apk'),
+    );
+
+    test('an update Android takes without asking installs on its own, and '
+        'Auto-install stays on', () async {
+      final project = downloaded();
+      final state = phone(project);
+      final asked = <String>[];
+      state.installReady.listen(asked.add);
+
+      await state.runAutomatic();
+      await until(() => state.byId(project.id)!.installedVersion == 'v2');
+
+      final now = state.byId(project.id)!;
+      expect(calls, ['silent', 'install'], reason: 'no permission screen');
+      expect(now.app!.systemName, 'org.app');
+      expect(now.autoInstall, isTrue);
+      expect(asked, isEmpty);
+    });
+
+    test('one Android would ask about waits for Install, with no dialog '
+        'and no error', () async {
+      for (final app in [mine, null]) {
+        final project = downloaded(app: app);
+        final state = phone(project, silent: false);
+        final asked = <String>[];
+        state.installReady.listen(asked.add);
+
+        await state.runAutomatic();
+        await pumpEventQueue();
+
+        final now = state.byId(project.id)!;
+        expect(calls, ['silent']);
+        expect(state.readyToInstall(now), isTrue);
+        expect(state.installFailed(now.id), isNull);
+        expect(now.autoInstall, isTrue);
+        expect(asked, isEmpty);
+      }
+    });
+
+    test('when Android asks after all, the update waits and is not tried '
+        'again after every check', () async {
+      final project = downloaded();
+      final state = phone(project, answer: null);
+
+      await state.runAutomatic();
+      await until(() => calls.contains('install'));
+      await until(() => state.installs.of(project.id) == null);
+      await state.runAutomatic();
+      await pumpEventQueue();
+
+      final now = state.byId(project.id)!;
+      expect(calls.where((c) => c == 'install'), hasLength(1));
+      expect(now.installedVersion, 'v1');
+      expect(state.readyToInstall(now), isTrue);
+      expect(state.installFailed(now.id), isNull);
+    });
+
+    test('its switch in Settings holds it', () async {
+      final project = downloaded();
+      final state = phone(project);
+      await state.updateSettings(
+        state.settings.copyWith(autoInstallOff: const [AutoMethod.apk]),
+      );
+
+      await state.runAutomatic();
+      await pumpEventQueue();
+
+      expect(calls, isEmpty);
+      expect(state.byId(project.id)!.installedVersion, 'v1');
+    });
+
+    test('the background check fetches and installs what needs no one, and '
+        'waits for it', () async {
+      final project = _project(dir, app: mine, assets: const [apk]);
+      final state = phone(project, background: true);
+
+      await state.runAutomatic();
+      await state.settle(waitLimit);
+
+      final now = state.byId(project.id)!;
+      expect(calls, ['silent', 'silent', 'install']);
+      expect(now.installedVersion, 'v2');
+    });
+
+    test('the background check leaves alone what Android would ask about, '
+        'and apps it never installed', () async {
+      for (final (app, silent) in [(mine, false), (null, true)]) {
+        final project = _project(dir, app: app, assets: const [apk]);
+        final state = phone(project, silent: silent, background: true);
+
+        await state.runAutomatic();
+        await state.settle(waitLimit);
+
+        final now = state.byId(project.id)!;
+        expect(now.downloadedTag, isNull, reason: 'left for the app to open');
+        expect(now.state, ProjectState.updateAvailable);
+        expect(calls, isNot(contains('install')));
+      }
+    });
+  });
 }

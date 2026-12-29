@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Android 12 and later: updates of apps this one installed need no
+         confirmation. -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"/>
+    <!-- Android hides other apps by default. Seeing the ones with a launcher
+         icon tells which of them this app installed. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+        </intent>
+    </queries>
+    <application>
+        <receiver
+            android:name=".ApkSessionReceiver"
+            android:exported="false"/>
+    </application>
+</manifest>

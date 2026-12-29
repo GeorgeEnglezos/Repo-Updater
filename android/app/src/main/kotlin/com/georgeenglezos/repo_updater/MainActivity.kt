@@ -5,11 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.io.File
 
 class MainActivity : FlutterActivity() {
     /** Text another app shared, until the screens take it. */
@@ -54,7 +52,6 @@ class MainActivity : FlutterActivity() {
                                 Uri.parse("package:$packageName"),
                             ),
                         )
-                        "install" -> startActivity(installIntent(call.arguments as String))
                         "openDownloads" ->
                             startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
                         else -> return@setMethodCallHandler result.notImplemented()
@@ -64,12 +61,5 @@ class MainActivity : FlutterActivity() {
                     result.error("failed", e.message, null)
                 }
             }
-    }
-
-    private fun installIntent(path: String): Intent {
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", File(path))
-        return Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 }

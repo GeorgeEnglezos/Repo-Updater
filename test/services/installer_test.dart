@@ -1838,20 +1838,27 @@ void main() {
 
     setUp(calls.clear);
 
-    InstallService android({bool allowed = true, bool blocked = false}) =>
-        InstallService(
-          os: 'android',
-          android: (method, [argument]) async {
-            calls.add(method);
-            if (blocked) throw PlatformException(code: 'no');
-            return method == 'canInstall' ? allowed : null;
-          },
-        );
+    /// [answer] is what Android says to an install: the package, null when
+    /// it wanted a confirmation nobody could give, or an error to throw.
+    InstallService android({
+      bool allowed = true,
+      Object? answer = 'org.foo',
+      bool silent = true,
+    }) => InstallService(
+      os: 'android',
+      android: (method, [argument]) async {
+        calls.add(method);
+        return switch (method) {
+          'canInstall' => allowed,
+          'silent' => silent,
+          'install' when answer is Exception => throw answer,
+          'install' => answer,
+          _ => null,
+        };
+      },
+    );
 
     InstallRequest apk() => request(download('a.apk'), type: InstallerType.apk);
-
-    Future<void> asked(InstallService s) =>
-        until(() => s.of('a')!.status == InstallStatus.unsure);
 
     test('an apk is an installer; split packages are refused', () async {
       final s = android();
@@ -1868,27 +1875,17 @@ void main() {
       }
     });
 
-    test('Android gives no result, so the user is asked', () async {
+    test("Android's answer is the result, with the package it names", () async {
       InstalledApp? installed;
       final s = android()..onInstalled = (_, a) => installed = a;
 
       s.start(apk());
-      await asked(s);
+      await finished(s, 'a');
 
       expect(calls, ['canInstall', 'install']);
-      expect(installed, isNull);
-      s.answer('a', installed: true);
+      expect(s.of('a')!.status, InstallStatus.done);
       expect(installed!.version, 'v2');
-    });
-
-    test('closing the sheet on the question lets others run', () async {
-      final s = android();
-
-      s.start(apk());
-      await asked(s);
-      s.dismiss('a');
-
-      expect(s.of('a'), isNull);
+      expect(installed!.systemName, 'org.foo');
     });
 
     test('no permission opens its setting and installs nothing', () async {
@@ -1901,8 +1898,70 @@ void main() {
       expect(s.of('a')!.failure!.reason, contains('Allow'));
     });
 
-    test('a refused handoff fails instead of hanging', () async {
-      final s = android(blocked: true);
+    test("each of Android's refusals says why, and keeps its words", () async {
+      for (final (code, reason) in [
+        ('aborted', 'cancelled'),
+        ('conflict', "can't replace"),
+        ('storage', diskFullReason),
+        ('incompatible', "doesn't work on this device"),
+        ('invalid', "couldn't use"),
+        ('blocked', 'blocked'),
+        ('failed', 'blocked'),
+      ]) {
+        InstalledApp? installed;
+        final s = android(
+          answer: PlatformException(code: code, message: 'INSTALL_FAILED_X'),
+        )..onInstalled = (_, a) => installed = a;
+
+        s.start(apk());
+        await finished(s, 'a');
+
+        final failure = s.of('a')!.failure!;
+        expect(failure.reason, contains(reason), reason: code);
+        expect(failure.details, 'INSTALL_FAILED_X');
+        expect(installed, isNull);
+      }
+    });
+
+    test('with no one watching, nothing asks: the permission setting stays '
+        'shut and a question from Android is taken back', () async {
+      InstalledApp? installed;
+      InstallFailure? told;
+      final s = android(allowed: false, answer: null)
+        ..onInstalled = ((_, a) => installed = a)
+        ..onUnwatchedFailure = (_, f) => told = f;
+      final file = download('a.apk');
+      expect(await s.updatesSilently(file: file), isTrue);
+
+      s.start(apk(), watched: false);
+      await until(() => s.of('a') == null);
+
+      expect(calls, ['silent', 'install']);
+      expect(installed, isNull);
+      expect(told, isNull, reason: 'it waits for Install, with no error');
+      expect(s.active, isFalse, reason: 'the next installer may run');
+      // The same file is not handed to Android again after every check.
+      expect(await s.updatesSilently(file: file), isFalse);
+      expect(await s.updatesSilently(package: 'org.foo'), isTrue);
+    });
+
+    test('with no one watching, an install Android never answers waits for '
+        'Install', () async {
+      InstallFailure? told;
+      final s = android(answer: TimeoutException('no answer'))
+        ..onUnwatchedFailure = (_, f) => told = f;
+      final file = download('a.apk');
+
+      s.start(apk(), watched: false);
+      await until(() => s.of('a') == null);
+
+      expect(told, isNull);
+      expect(s.active, isFalse, reason: 'the next installer may run');
+      expect(await s.updatesSilently(file: file), isFalse);
+    });
+
+    test('a watched install Android could not ask about fails', () async {
+      final s = android(answer: null);
 
       s.start(apk());
       await finished(s, 'a');
@@ -1910,15 +1969,15 @@ void main() {
       expect(s.of('a')!.status, InstallStatus.failed);
     });
 
-    test('with no sheet to ask on, nothing is recorded', () async {
-      InstalledApp? installed;
-      final s = android()..onInstalled = (_, a) => installed = a;
-
-      s.start(apk(), watched: false);
-      await finished(s, 'a');
-
-      expect(s.of('a')!.status, InstallStatus.failed);
-      expect(installed, isNull);
+    test('only Android knows what updates without asking', () async {
+      expect(await android(silent: false).updatesSilently(file: 'a'), isFalse);
+      expect(
+        await InstallService(
+          os: 'windows',
+          android: (_, [_]) => throw StateError('not a phone'),
+        ).updatesSilently(file: 'a'),
+        isFalse,
+      );
     });
   });
 

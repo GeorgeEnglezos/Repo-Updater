@@ -24,6 +24,8 @@ dependencies:
   tray_manager: ^0.5.3
   launch_at_startup: ^0.5.1
   workmanager: ^0.10.10
+  apk_session:
+    path: packages/apk_session
   connectivity_plus: ^7.3.2
   flutter_secure_storage: ^10.3.4
   win32_registry: ^2.1.0

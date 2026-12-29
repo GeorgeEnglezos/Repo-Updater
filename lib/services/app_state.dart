@@ -1987,12 +1987,13 @@ class AppState extends ChangeNotifier {
 
   /// Before a first install anything goes: that run asks whatever the file
   /// leaves open. After it, auto-install reuses those answers and only runs
-  /// what needs no window.
+  /// what needs no window. Android says per update whether it needs one.
   bool canAutoInstall(Project p) {
     if (!installsHere(p)) return false;
     final app = p.app;
     return app == null ||
         app.kind == AppKind.portable ||
+        app.type == InstallerType.apk ||
         (app.type?.silent ?? false);
   }
 
@@ -2069,8 +2070,8 @@ class AppState extends ChangeNotifier {
           p.isNewer(release.tag, p.downloadedTag) &&
           !_turnedDown(p, release.tag);
       if (!wanted) {
-        if (background) continue;
         if (p.autoInstall && readyToInstall(p)) await _autoInstall(id);
+        if (background) continue;
         // A file that failed waits for Retry instead of being asked for
         // again after every check.
         if (!paused && downloads.of(id) == null) _chainExtras(id);
@@ -2080,9 +2081,10 @@ class AppState extends ChangeNotifier {
           _edit(id, (now) => now.copyWith(state: ProjectState.upToDate));
         }
       } else if (background) {
-        // A download would be cut off with the task, and no one is there to
-        // ask. These wait for the app to open.
-        continue;
+        // No one is there to ask, and Android ends the task within minutes:
+        // only an update that then installs on its own is fetched. The rest
+        // wait for the app to open.
+        if (!needsFileChoice(p) && await _updatesUnseen(p)) _fetch(p);
       } else if (needsFileChoice(p)) {
         _ask(id);
       } else {
@@ -2091,9 +2093,22 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Whether Android would take [p]'s next update without asking, going by
+  /// the app installed last. False before any install through this app.
+  Future<bool> _updatesUnseen(Project p) async {
+    final package = p.app?.systemName;
+    return package != null &&
+        p.app?.type == InstallerType.apk &&
+        p.autoInstall &&
+        _settings.autoInstalls(AutoMethod.apk) &&
+        await installs.updatesSilently(package: package);
+  }
+
   /// Whether [p]'s file may install with no one watching.
   bool _mayAutoInstall(Project p) =>
       !paused &&
+      // The app has opened since, and does this itself.
+      !_keepsQuiet &&
       _settings.autoInstall &&
       p.autoInstall &&
       canAutoInstall(p) &&
@@ -2128,6 +2143,11 @@ class AppState extends ChangeNotifier {
       );
       if (!_settings.autoInstalls(method)) return;
       if (await checksumOf(p) == Checksum.differs) return;
+      // Android would ask: nothing opens on its own, so it waits for Install.
+      if (inspection.type == InstallerType.apk &&
+          !await installs.updatesSilently(file: p.downloadedFile)) {
+        return;
+      }
     } on InstallFailure {
       return;
     }
@@ -2147,6 +2167,14 @@ class AppState extends ChangeNotifier {
         !identical(now.app, app) ||
         !_mayAutoInstall(now)) {
       return;
+    }
+    if (inspection.type == InstallerType.apk) {
+      return install(
+        now,
+        kind: AppKind.installer,
+        type: InstallerType.apk,
+        watched: false,
+      );
     }
     if (app == null) return _firstAutoInstall(now, inspection);
     final executable = programOf(app);
@@ -2636,49 +2664,75 @@ class AppState extends ChangeNotifier {
     d.tag: ?d.publishedAt,
   };
 
+  /// Downloads that are in but not yet taken into the library, or handed to
+  /// auto-install.
+  int _takingIn = 0;
+
+  /// For the background check, which ends with its task: waits until what it
+  /// started has downloaded and installed, for at most [limit]. A download
+  /// still running then is dropped, and starts over when the app opens or at
+  /// the next check.
+  // ponytail: starts over, so a file too big for one task never arrives in
+  // the background. Resume the partial file if that turns out to matter.
+  Future<void> settle(Duration limit) async {
+    final watch = Stopwatch()..start();
+    while ((working || _takingIn > 0) &&
+        watch.elapsed < limit &&
+        !_keepsQuiet) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    await downloads.stopForQuit();
+    await flush();
+  }
+
   void _downloadedMain(Download d) {
     var outdated = const <OldFile>[];
+    _takingIn++;
     unawaited(
       _update(d.projectId, (p) {
-        final (old, out) = _oldAfter(p, d);
-        outdated = out;
-        final latest = p.latestRelease?.tag == d.tag;
-        return p.copyWith(
-          downloadedFile: d.savedFile,
-          downloadedTag: d.tag,
-          oldFiles: old,
-          releaseDates: _datedBy(p, d),
-          // Empty, not null: null would keep the previous file's hash.
-          downloadedSha256: d.asset.sha256 ?? '',
-          seenVersion: latest ? d.tag : null,
-          notifiedTag: latest ? d.tag : null,
-          state:
-              latest && p.app == null && p.state == ProjectState.updateAvailable
-              ? ProjectState.upToDate
-              : null,
-        );
-      }).then((_) async {
-        await _deleteOld(outdated);
-        await _checkRunnable(d.projectId);
-        final p = byId(d.projectId);
-        if (_announced.remove(d.projectId) && p != null) {
-          _queue(
-            downloadedNote(
-              p,
-              d.tag,
-              sizeBytes: d.asset.sizeBytes,
-              folder: path.dirname(d.savedFile),
-              canInstall: canInstall(p),
-            ),
-          );
-        }
-        if (_installAfter.remove(d.projectId)) {
-          if (p != null && canInstall(p)) _installReady.add(d.projectId);
-        } else if (p != null && p.autoInstall) {
-          await _autoInstall(d.projectId);
-        }
-        _chainExtras(d.projectId);
-      }),
+            final (old, out) = _oldAfter(p, d);
+            outdated = out;
+            final latest = p.latestRelease?.tag == d.tag;
+            return p.copyWith(
+              downloadedFile: d.savedFile,
+              downloadedTag: d.tag,
+              oldFiles: old,
+              releaseDates: _datedBy(p, d),
+              // Empty, not null: null would keep the previous file's hash.
+              downloadedSha256: d.asset.sha256 ?? '',
+              seenVersion: latest ? d.tag : null,
+              notifiedTag: latest ? d.tag : null,
+              state:
+                  latest &&
+                      p.app == null &&
+                      p.state == ProjectState.updateAvailable
+                  ? ProjectState.upToDate
+                  : null,
+            );
+          })
+          .then((_) async {
+            await _deleteOld(outdated);
+            await _checkRunnable(d.projectId);
+            final p = byId(d.projectId);
+            if (_announced.remove(d.projectId) && p != null) {
+              _queue(
+                downloadedNote(
+                  p,
+                  d.tag,
+                  sizeBytes: d.asset.sizeBytes,
+                  folder: path.dirname(d.savedFile),
+                  canInstall: canInstall(p),
+                ),
+              );
+            }
+            if (_installAfter.remove(d.projectId)) {
+              if (p != null && canInstall(p)) _installReady.add(d.projectId);
+            } else if (p != null && p.autoInstall) {
+              await _autoInstall(d.projectId);
+            }
+            if (!background) _chainExtras(d.projectId);
+          })
+          .whenComplete(() => _takingIn--),
     );
   }
 

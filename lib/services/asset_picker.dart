@@ -2,6 +2,7 @@ import 'dart:ffi' show Abi;
 import 'dart:io' show Platform;
 
 import '../models/project.dart';
+import 'device.dart' show isAndroid;
 import 'maturity.dart' show bareVersion;
 
 /// The device a download is for.
@@ -30,7 +31,8 @@ String? machineArch() {
 
 /// This device, from the running platform and CPU.
 Target currentTarget() => Target(
-  Platform.operatingSystem,
+  // The flag, so tests can stand in for a phone.
+  isAndroid ? Os.android : Platform.operatingSystem,
   machineArch() ?? (Abi.current().toString().endsWith('_arm') ? 'arm' : 'x64'),
 );
 

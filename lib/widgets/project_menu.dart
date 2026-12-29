@@ -313,7 +313,6 @@ List<MenuAction> bulkActions(
             : () => state.setAutoInstallFor([
                 for (final p in canAuto) p.id,
               ], autoInstall != true),
-        desktopOnly: true,
       ),
     MenuAction.more(
       Icons.devices_outlined,

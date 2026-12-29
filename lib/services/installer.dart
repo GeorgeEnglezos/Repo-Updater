@@ -52,10 +52,17 @@ const _silentLimit = Duration(minutes: 30);
 /// MainActivity's side of Android installs.
 const androidInstaller = MethodChannel('repo_updater/install');
 
+/// The apk_session plugin's side: the installs themselves, which the
+/// background check runs too, where there is no MainActivity.
+const _apkSessions = MethodChannel('repo_updater/apk');
+
 typedef Android = Future<Object?> Function(String method, [Object? argument]);
 
 Future<Object?> _askAndroid(String method, [Object? argument]) =>
-    androidInstaller.invokeMethod(method, argument);
+    (method == 'install' || method == 'silent'
+            ? _apkSessions
+            : androidInstaller)
+        .invokeMethod(method, argument);
 
 /// Runs installs. Portable apps go in parallel, installers
 /// one at a time. Jobs live in memory, so closing the app ends them.
@@ -1609,32 +1616,112 @@ class InstallService extends ChangeNotifier {
     return _exec('xdg-open', [r.file], limit: null);
   }
 
-  /// Android's installer runs on its own and reports nothing back.
-  Future<ProcessResult> _installApk(InstallRequest r) async {
+  /// Files Android wanted a confirmation for when no one was there to give
+  /// it, so the same file isn't copied to Android again after every check.
+  // ponytail: forgotten with the app, so a background check tries such a file
+  // once per run. Keep it in the library if that ever costs battery.
+  final _asksFor = <String>{};
+
+  /// Whether Android may update an app with no confirmation: on Android 12
+  /// and later, one that Repo Updater installed last. Named by its [package],
+  /// or by the [file] that updates it. Android has the last word when the
+  /// update runs.
+  Future<bool> updatesSilently({String? package, String? file}) async {
+    if (_os != Os.android || _asksFor.contains(file)) return false;
     try {
-      if (await _android('canInstall') != true) {
+      return await _android('silent', {'package': package, 'file': file}) ==
+          true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Android installs it and says how that ended. It asks the user first
+  /// unless it may update the app without, and an install nobody is watching
+  /// is taken back instead.
+  Future<void> _installApk(InstallJob job) async {
+    final r = job.request;
+    Object? package;
+    try {
+      if (!job.unattended && await _android('canInstall') != true) {
         await _android('allowInstalls');
         throw const InstallFailure(
           'Allow Repo Updater to install apps.',
           'Turn on Allow from this source, come back, and press Retry.',
         );
       }
-      await _android('install', r.file);
+      job.status = InstallStatus.waiting;
+      _step(job, 'Waiting for Android');
+      final run = _android('install', {'file': r.file, 'ask': !job.unattended});
+      // With its question open, it waits for a person, who may take any time.
+      package = await (job.unattended ? run.timeout(_silentLimit) : run);
     } on PlatformException catch (e) {
-      throw _blocked(e);
+      throw _apkFailure(e);
+    } on TimeoutException {
+      // Android never answered: it waits for the user like one it asks about.
+      package = null;
     }
-    return ProcessResult(0, 0, '', '');
+    if (package == null) {
+      if (!job.unattended) {
+        throw const InstallFailure(
+          "Android couldn't show its question.",
+          'Open Repo Updater and try again.',
+        );
+      }
+      // Left as it was, ready to install, for the user to start.
+      _asksFor.add(r.file);
+      _jobs.remove(r.projectId);
+      notifyListeners();
+      return _pump();
+    }
+    _finished(
+      job,
+      _installerApp(
+        r,
+        package == '' ? null : InstalledProgram(name: '$package'),
+      ),
+    );
+  }
+
+  /// Why Android turned an APK down, from the status the plugin names.
+  InstallFailure _apkFailure(PlatformException e) {
+    final (reason, fix) = switch (e.code) {
+      // Android's own question was answered with Cancel.
+      'aborted' => (
+        'The install was cancelled.',
+        'Try again when you are ready.',
+      ),
+      'conflict' => (
+        "This file can't replace the app that is installed.",
+        'It may be signed by someone else. Uninstall the app, then try again.',
+      ),
+      'storage' => (diskFullReason, diskFullFix),
+      'incompatible' => (
+        "This file doesn't work on this device.",
+        'Pick another file from the release.',
+      ),
+      'invalid' => (
+        "Android couldn't use this file.",
+        'It may be damaged, or older than the app that is installed. '
+            'Download it again.',
+      ),
+      _ => (
+        'Android blocked this install.',
+        "Check the device's security settings and try again.",
+      ),
+    };
+    return InstallFailure(reason, fix, details: e.message ?? e.code);
   }
 
   Future<ProcessResult> _startInstaller(InstallRequest r) => switch (r.type) {
     InstallerType.deb || InstallerType.rpm => _installPackage(r),
     InstallerType.pkg => _exec('open', ['-W', r.file], limit: null),
-    InstallerType.apk => _installApk(r),
     _ => _script(elevatedScript, _launch(r), limit: null),
   };
 
   Future<void> _runInstaller(InstallJob job) async {
     final r = job.request;
+    if (r.type == InstallerType.apk) return _installApk(job);
     final macApp = r.type == InstallerType.macApp;
     final before = macApp ? null : await _programs();
     final folder = r.previous?.folder;
@@ -1753,12 +1840,10 @@ class InstallService extends ChangeNotifier {
             (path.equals(other, folder) || path.isWithin(folder, other));
       });
 
-  /// `open -W`, `xdg-open` and Android's handoff end cleanly whatever the user
-  /// did, so only a change in the system's list shows anything installed.
+  /// `open -W` and `xdg-open` end cleanly whatever the user did, so only a
+  /// change in the system's list shows anything installed.
   bool _exitProvesNothing(InstallRequest r) =>
-      (r.type?.isPackage ?? false) ||
-      r.type == InstallerType.pkg ||
-      r.type == InstallerType.apk;
+      (r.type?.isPackage ?? false) || r.type == InstallerType.pkg;
 
   Map<String, String> _launch(InstallRequest r) {
     final silent = !r.silent

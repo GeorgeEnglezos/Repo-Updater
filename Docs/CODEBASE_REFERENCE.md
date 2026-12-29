@@ -14,6 +14,7 @@ lib/
 └── widgets/           # Reusable UI: project cards, menus, setting rows, dialogs
 test/                  # Unit and widget tests, mirroring lib/
 windows/ linux/ macos/ android/   # Platform runners; windows/installer.iss is the Inno Setup script
+packages/apk_session/  # Android plugin: installs APKs through PackageInstaller sessions. A plugin so the background check's engine has it too
 ```
 
 ## Layers
