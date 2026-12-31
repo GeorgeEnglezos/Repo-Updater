@@ -104,7 +104,7 @@ Each project opens in a side panel with README, Latest release, Releases and Set
 
 ### Downloads and installs
 
-- Turn on **Auto-download** or **Auto-install** in a project's menu or Settings tab. Auto-install needs a **silent installer** (see [What works where](#what-works-where)).
+- Turn on **Auto-download** or **Auto-install** in a project's menu or Settings tab. Auto-install needs a **silent installer**, or on Android an app that Repo Updater installed (see [What works where](#what-works-where)).
 - **Settings > Downloads** can pause all automatic installs, or only those of one kind, such as MSI installers.
 - Choose **how many downloads** run at once.
 - Keep **old releases** instead of replacing them: the last one or all, for every project or just one.
@@ -143,11 +143,15 @@ Accounts, checking, wait time, downloads, automatic installs, notifications and 
 | **Notifications** | Yes | Yes | Yes | Yes |
 | **Downloads** (resume, SHA-256 check) | Yes | Yes | Yes | Yes |
 | **Install through the app** | Inno Setup, NSIS, MSI, MSIX, other setup `.exe`, portable zip | dmg, pkg, `.app` in a zip | deb, rpm, AppImage, portable tar | APK |
-| **Auto-install** | Portable apps, Inno Setup, NSIS, MSI | No | Portable apps (AppImage, tar) | No, Android asks every time |
+| **Auto-install** | Portable apps, Inno Setup, NSIS, MSI | No | Portable apps (AppImage, tar) | Updates of apps Repo Updater installed, on Android 14 or later |
 | **Shortcuts** | Start Menu, optional Desktop | No | App menu entry, optional Desktop | No |
 | **Send APKs to a phone over adb** | Yes | Yes | Yes | No |
 
 Installers not listed under Auto-install open their own window or ask for your password, so they always need you.
+
+On Android, the system decides update by update. It lets Repo Updater update an app without asking only on Android 12 or later, when Repo Updater itself installed the version on the phone, and when the app is built for a recent enough Android. So the first install of every app asks, and so does the first update of an app that came from somewhere else. After that, pressing Install no longer brings up Android's question.
+
+Updates go in on their own, also from the background check, on Android 14 or later. Updating an app closes it, so Repo Updater first asks Android whether the app is in use, and an update of an app you are using waits for the next check. Android 12 and 13 cannot answer that, so there every update waits at Ready to install until you press Install. So does any update Android wants to ask about. Android 11 always asks.
 
 ## Building from source
 

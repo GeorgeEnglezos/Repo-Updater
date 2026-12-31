@@ -39,6 +39,8 @@ void backgroundCheck() {
       final state = await _loadState(notifications, turn: turn);
       await notifications.init(state.handleNote);
       await state.autoCheck();
+      // Android gives the task ten minutes. What it fetched installs in them.
+      await state.settle(const Duration(minutes: 8));
     } on Object catch (e, stack) {
       // No check without notifications: it would count what it found as told.
       debugPrint('The background check stopped: $e\n$stack');

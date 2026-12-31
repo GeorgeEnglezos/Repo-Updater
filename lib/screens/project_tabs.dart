@@ -479,15 +479,17 @@ class _SettingsTab extends StatelessWidget {
                   : (v) => state.setAutoDownload(p.id, v ?? false),
             ),
             // The rules of the project menu's Auto-install.
-            if (!isAndroid && state.installsHere(p))
+            if (state.installsHere(p))
               CheckTile(
                 title: const Text('Auto-install'),
                 subtitle: Text(
                   !p.autoInstall && !state.canAutoInstall(p)
                       ? 'Needs a silent installer.'
-                      : state.settings.autoInstall
-                      ? 'Installs new releases once they are downloaded.'
-                      : 'Off in Settings for every project.',
+                      : !state.settings.autoInstall
+                      ? 'Off in Settings for every project.'
+                      : isAndroid
+                      ? androidAutoNote
+                      : 'Installs new releases once they are downloaded.',
                 ),
                 value: p.autoInstall,
                 onChanged: p.autoInstall || state.canAutoInstall(p)

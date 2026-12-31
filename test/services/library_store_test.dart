@@ -60,21 +60,6 @@ void main() {
     expect(found.downloads, startsWith(dir.path));
   });
 
-  test(
-    'Android shares the download folder with its installer, no more',
-    () async {
-      asAndroid();
-      final found = await findLibrary(support: () async => dir);
-      final shared = RegExp(r'<external-path [^>]*path="([^"]*)"').allMatches(
-        File('android/app/src/main/res/xml/file_paths.xml').readAsStringSync(),
-      );
-      expect(
-        [for (final m in shared) '/storage/emulated/0/${m[1]}'],
-        ['${found.downloads}/'],
-      );
-    },
-  );
-
   test('a missing file is an empty library', () async {
     expect((await LibraryStore(file).load()).projects, isEmpty);
   });

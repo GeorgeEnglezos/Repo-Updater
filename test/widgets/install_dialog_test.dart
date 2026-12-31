@@ -161,6 +161,20 @@ void main() {
     expect(find.text(onceNote), findsNothing);
   });
 
+  testWidgets("on Android, auto-install says the question is Android's", (
+    tester,
+  ) async {
+    final apk = _project(file('app.apk')).copyWith(autoInstall: true);
+    final state = AppState(
+      checkerFor: (_) => throw UnimplementedError(),
+      installs: InstallService(os: 'android'),
+      initial: LibraryData(projects: [apk]),
+    );
+    await open(tester, state, apk);
+    expect(find.text(androidOnceNote), findsOneWidget);
+    expect(find.text(windowNote), findsNothing);
+  });
+
   testWidgets('auto-install asks the rest once', (tester) async {
     final zip = _project(file('app.zip')).copyWith(autoInstall: true);
     await open(tester, stateFor(zip, listing: 'a.exe\nb.exe\n'), zip);

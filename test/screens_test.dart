@@ -22,6 +22,7 @@ import 'package:repo_updater/services/settings.dart';
 import 'package:repo_updater/theme/app_theme.dart';
 import 'package:repo_updater/theme/ui_tokens.dart';
 import 'package:repo_updater/widgets/accounts.dart';
+import 'package:repo_updater/widgets/install_dialog.dart' show androidAutoNote;
 import 'package:repo_updater/widgets/segments.dart';
 import 'package:repo_updater/widgets/app_version.dart';
 import 'package:repo_updater/widgets/labeled_frame.dart';
@@ -527,6 +528,8 @@ void main() {
         'Include pre-releases',
         'Changes apply from the next check.',
         'Delete the APK after installing',
+        'Install updates automatically',
+        'App updates',
       ];
       final tops = [for (final r in rows) tester.getTopLeft(find.text(r)).dy];
       expect(tops, [...tops]..sort());
@@ -979,11 +982,6 @@ void main() {
       tester,
     ) async {
       asAndroid();
-      const files = {
-        'windows': 'app.exe',
-        'linux': 'app.AppImage',
-        'macos': 'app.dmg',
-      };
       final state = stateWith(
         data: LibraryData(
           projects: [
@@ -996,7 +994,7 @@ void main() {
                 publishedAt: fixedNow.subtract(const Duration(days: 9)),
                 assets: [
                   Asset(
-                    fileName: files[Platform.operatingSystem]!,
+                    fileName: 'app.apk',
                     sizeBytes: 1,
                     url: 'https://example.com/app',
                   ),
@@ -1596,6 +1594,13 @@ void main() {
       expect(find.text('Needs a silent installer.'), findsOneWidget);
     });
 
+    testWidgets('on Android it says what Android allows', (tester) async {
+      asAndroid();
+      await open(tester, fixtureProject('tunebox'));
+      expect(tile(tester, 'Auto-install').onChanged, isNotNull);
+      expect(find.text(androidAutoNote), findsOneWidget);
+    });
+
     testWidgets('says when Settings has it off', (tester) async {
       await open(
         tester,
@@ -2079,18 +2084,10 @@ void main() {
     tester,
   ) async {
     asAndroid();
-    const files = {
-      'windows': 'app.exe',
-      'linux': 'app.AppImage',
-      'macos': 'app.dmg',
-    };
     final projects = [
       for (final p in fixtureProjects)
         p.name == 'tunebox'
-            ? p.copyWith(
-                downloadedFile: files[Platform.operatingSystem],
-                downloadedTag: 'v0.9.3',
-              )
+            ? p.copyWith(downloadedFile: 'app.apk', downloadedTag: 'v0.9.3')
             : p,
     ];
     await pumpApp(

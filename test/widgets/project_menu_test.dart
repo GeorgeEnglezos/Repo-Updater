@@ -806,6 +806,7 @@ void main() {
       for (final label in [
         'Check now',
         'Auto-download',
+        'Auto-install',
         'Folders',
         'Open on GitHub',
         'Copy link',
@@ -877,7 +878,6 @@ void main() {
     expect(tester.getSize(remove).height, greaterThanOrEqualTo(48));
     for (final label in [
       'Platforms',
-      'Auto-install',
       'Open download folder',
       'Send to phone',
     ]) {
@@ -890,6 +890,8 @@ void main() {
         reason: label,
       );
     }
+    // Android updates apps this one installed without asking.
+    expect(find.text('Auto-install'), findsOneWidget);
 
     final auto = state.byId(_id)!.autoDownload;
     await tester.tap(find.text('Auto-download'));

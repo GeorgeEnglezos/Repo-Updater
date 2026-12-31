@@ -1,0 +1,19 @@
+name: apk_session
+description: Android's side of installing APKs. A plugin, not code in the app, so that the background check's engine gets it too.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.11.0
+  flutter: ">=3.41.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.georgeenglezos.apk_session
+        pluginClass: ApkSessionPlugin

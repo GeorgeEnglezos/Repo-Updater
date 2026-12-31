@@ -21,6 +21,16 @@ const windowNote =
     'This installer opens its own window, so it needs you every time. '
     'Auto-install turns off after this.';
 
+/// What Auto-install can do on a phone: Android decides, update by update.
+const androidAutoNote =
+    'Updates on its own on Android 14 and later, for apps Repo Updater '
+    'installed, while the app is not in use. Other updates wait for you.';
+
+/// Why an app with Auto-install on is still asked about.
+const androidOnceNote =
+    'Android asks about this one. Once Repo Updater has installed it, later '
+    'updates can go in without asking.';
+
 /// Nothing runs until this is confirmed.
 Future<void> showInstallDialog(
   BuildContext context,
@@ -112,8 +122,12 @@ class _InstallDialogState extends State<InstallDialog> {
     unawaited(_load());
   }
 
+  bool get _apk => _inspection?.type == InstallerType.apk;
+
   bool get _needsWindow =>
-      _kind == AppKind.installer && !(_inspection?.canRunSilently ?? true);
+      _kind == AppKind.installer &&
+      !_apk &&
+      !(_inspection?.canRunSilently ?? true);
 
   bool get _ready {
     final inspection = _inspection;
@@ -178,7 +192,11 @@ class _InstallDialogState extends State<InstallDialog> {
       // installer, so that warning shows even with Settings holding it.
       if (_p.autoInstall && (_needsWindow || widget.state.settings.autoInstall))
         Text(
-          _needsWindow ? windowNote : onceNote,
+          _needsWindow
+              ? windowNote
+              : _apk
+              ? androidOnceNote
+              : onceNote,
           style: TextStyle(color: t.accent),
         ),
       Text(installed == null ? tag : '$installed to $tag'),

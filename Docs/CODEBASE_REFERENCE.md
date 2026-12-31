@@ -15,6 +15,7 @@ lib/
 test/                  # Unit and widget tests, mirroring lib/
 windows/ linux/ macos/ android/   # Platform runners; windows/installer.iss is the Inno Setup script,
                                   # linux/packaging/ has the Linux .desktop file and install.sh
+packages/apk_session/  # Android plugin: installs APKs through PackageInstaller sessions. A plugin so the background check's engine has it too
 ```
 
 ## Layers
