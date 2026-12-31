@@ -14,6 +14,7 @@ import 'package:repo_updater/screens/setup_wizard.dart';
 import 'package:repo_updater/services/app_state.dart';
 import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/library_store.dart';
+import 'package:repo_updater/services/quick_finds.dart';
 import 'package:repo_updater/widgets/setting_rows.dart';
 
 import 'fixtures.dart';
@@ -453,6 +454,101 @@ void main() {
     }
     return http.Response(jsonEncode(body), 200);
   });
+
+  AppState withFinds({FakeHost? host}) => stateWith(
+    host:
+        host ??
+        FakeHost({
+          'alpha': repoInfo([rel('v1.0.0', const Duration(days: 9))]),
+        }),
+    fetchQuickFinds: () async => (groups: quickGroups, builtIn: false),
+  )..quickFinds.showOs('windows');
+
+  testWidgets('Quick finds picks go in with the main button', (tester) async {
+    final state = withFinds();
+    await open(tester, state);
+    await next(tester);
+    await tester.tap(find.byKey(const ValueKey('group-pc-tools')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('group-media')), findsNothing);
+    await tester.tap(find.text('Select all 2'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Back to all groups'));
+    await tester.pumpAndSettle();
+    expect(find.text('2 picked'), findsOneWidget);
+    expect(mainLabel(tester), 'Add 2 apps');
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(state.projects.single.name, 'alpha');
+    expect(state.folders.single.name, 'PC tools');
+    expect(find.textContaining('1 added to PC tools.'), findsOneWidget);
+    expect(find.textContaining('acme/both: '), findsOneWidget);
+    expect(state.quickFinds.report, isNull);
+  });
+
+  for (final size in const [Size(1000, 700), Size(390, 800)]) {
+    testWidgets('a long group in setup scrolls to its end at $size', (
+      tester,
+    ) async {
+      final repos = [
+        for (var i = 0; i < 40; i++)
+          '{"repo": "acme/r$i", "platforms": ["windows"]}',
+      ];
+      final many = QuickGroup.parse(
+        'many',
+        '{"name": "Many", "platforms": ["windows"], "repos": [${repos.join(',')}]}',
+      )!;
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final state = stateWith(
+        fetchQuickFinds: () async => (groups: [many], builtIn: false),
+      )..quickFinds.showOs('windows');
+      await open(tester, state);
+      await next(tester);
+      await tester.tap(find.byKey(const ValueKey('group-many')));
+      await tester.pumpAndSettle();
+      final last = find.byKey(const ValueKey('find-many-acme/r39'));
+      await tester.ensureVisible(last);
+      await tester.pumpAndSettle();
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      expect(state.quickFinds.count, 1);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final own in [true, false]) {
+    testWidgets('closing setup, own Quick finds add: $own', (tester) async {
+      final gate = Completer<void>();
+      final info = repoInfo([rel('v1.0.0', const Duration(days: 9))]);
+      final state = withFinds(
+        host: SlowHost(gate, {'alpha': info, 'both': info}),
+      );
+      final finds = state.quickFinds;
+      await open(tester, state);
+      await next(tester);
+      finds.pick(quickGroups[0], finds.shown(quickGroups[0]), on: true);
+      await tester.pump();
+      if (own) {
+        await tester.tap(find.byType(FilledButton));
+      } else {
+        unawaited(finds.add());
+      }
+      await tester.pump();
+      expect(finds.busy, isTrue);
+      await tester.tap(find.byTooltip('Close'));
+      // One frame starts the closing, one ends it, one takes setup away.
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.byType(SetupWizard), findsNothing);
+      expect(finds.stopping, own);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(finds.busy, isFalse);
+    });
+  }
 
   /// Signed in through the GitHub CLI as me; the token "bob" is bob.
   AppState signedIn(MockClient client) => stateWith(

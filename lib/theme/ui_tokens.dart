@@ -33,6 +33,12 @@ abstract final class UiBreak {
   /// A list row narrower than this puts its controls under its text.
   static const stackRow = 520.0;
 
+  /// A page at least this wide sets three of Quick finds' apps side by side.
+  static const cards = 720.0;
+
+  /// A page less tall than this, at normal text size, scrolls its header too.
+  static const shortPage = 480.0;
+
   /// A filter row narrower than this shortens Sort to its icon.
   static const shortSort = 760.0;
 

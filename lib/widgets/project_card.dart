@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
 import '../models/project.dart';
 import '../services/asset_picker.dart';
@@ -502,20 +501,7 @@ class _OsIcons extends StatelessWidget {
         style: t.caption,
       );
     }
-    final size = MediaQuery.textScalerOf(context).scale(UiSize.iconSmall);
-    return Wrap(
-      spacing: UiSpace.xs,
-      runSpacing: UiSpace.xs,
-      children: [
-        for (final os in on)
-          FaIcon(
-            osIcons[os],
-            key: ValueKey('os-$os'),
-            size: size,
-            color: t.foreground,
-          ),
-      ],
-    );
+    return OsIcons(on);
   }
 }
 

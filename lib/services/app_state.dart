@@ -26,6 +26,7 @@ import 'library_store.dart';
 import 'links.dart';
 import 'maturity.dart';
 import 'notifications.dart';
+import 'quick_finds.dart';
 import 'repo_ref.dart';
 import 'self_update.dart';
 import 'settings.dart';
@@ -89,6 +90,7 @@ class AppState extends ChangeNotifier {
     this.askNotifications,
     this.isMetered,
     this.fetchSelf,
+    this.fetchQuickFinds,
     this.takeShared,
     this.onSettings,
     this.loginItemOn,
@@ -129,6 +131,12 @@ class AppState extends ChangeNotifier {
       ..onUnwatchedFailure = _installFailed
       ..addListener(notifyListeners);
   }
+
+  /// Reads the Quick finds lists. Null in tests that do without.
+  final Future<QuickList> Function()? fetchQuickFinds;
+
+  /// Quick finds, for its own screen and for setup.
+  late final quickFinds = QuickFinds(this, fetchQuickFinds);
 
   /// Hands over the text another app shared to this one, once. Null where
   /// nothing can be shared to the app.
@@ -659,6 +667,20 @@ class AppState extends ChangeNotifier {
           );
   }
 
+  /// The repositories on [host] that match [words].
+  Future<SearchResult> searchHost(Host host, String words) async {
+    final api = checkerFor(_settings).hosts[host];
+    return api is RepoSearch
+        ? (api as RepoSearch).search(words)
+        : (
+            hits: const <RepoHit>[],
+            error: const HostError(
+              HostErrorKind.badResponse,
+              'this host has no search',
+            ),
+          );
+  }
+
   List<Folder> get folders => List.unmodifiable(_folders);
   List<Project> get projects => List.unmodifiable(_projects);
   Settings get settings => _settings;
@@ -1084,13 +1106,18 @@ class AppState extends ChangeNotifier {
   /// now (offline, rate limited) is added and checked again later. A user,
   /// organization or group link goes into its own folder, not [folderId].
   /// [onProgress] hears how far through the links it is, and [stop] ends the
-  /// run early: what is in stays in.
+  /// run early: what is in stays in. [limits] carries the servers whose limit is
+  /// used up from one call to the next.
   Future<AddReport> addLinks(
     String text, {
     String? folderId,
     void Function(int done, int total)? onProgress,
     bool Function()? stop,
+    Map<String, HostError>? limits,
   }) async {
+    // Once a server's limit is used up it isn't asked about the rest: they go
+    // in as they are, and are checked when it answers again.
+    final spent = limits ?? {};
     final checker = checkerFor(_settings);
     final added = <String>[];
     final duplicates = <String>[];
@@ -1122,20 +1149,27 @@ class AppState extends ChangeNotifier {
           // Removed before with its app kept: checked as having it again.
           final kept = _keptApps[ref.id.toLowerCase()];
           final app = kept != null && await _free(kept.app) ? kept : null;
-          return checker.check(
-            Project(
-              id: ref.id,
-              host: ref.host,
-              server: ref.server,
-              owner: ref.owner,
-              name: ref.name,
-              stars: 0,
-              state: ProjectState.checking,
-              folderIds: folderId == null ? const [] : [folderId],
-              app: app?.app,
-              releaseDates: {if (app != null) app.app.version: ?app.released},
-            ),
+          final project = Project(
+            id: ref.id,
+            host: ref.host,
+            server: ref.server,
+            owner: ref.owner,
+            name: ref.name,
+            stars: 0,
+            state: ProjectState.checking,
+            folderIds: folderId == null ? const [] : [folderId],
+            app: app?.app,
+            releaseDates: {if (app != null) app.app.version: ?app.released},
           );
+          final server = ref.server ?? ref.host.name;
+          if (spent[server] case final limit?) {
+            return checker.judge(project, FetchFailed(limit));
+          }
+          final r = await checker.check(project);
+          if (r.error case final e? when e.kind == HostErrorKind.rateLimited) {
+            spent[server] = e;
+          }
+          return r;
         },
         done: (n, r) {
           next(n + 1);
@@ -1320,18 +1354,10 @@ class AppState extends ChangeNotifier {
       onProgress: onProgress,
       stop: stop,
     );
-    var joined = 0;
-    for (final link in report.duplicates) {
-      final ref = parseRepoRef(link);
-      final p = ref == null ? null : byId(ref.id);
-      if (p != null && !p.folderIds.contains(folderId) && !takenOut(ref)) {
-        _edit(
-          p.id,
-          (now) => now.copyWith(folderIds: [...now.folderIds, folderId]),
-        );
-        joined++;
-      }
-    }
+    final joined = _join(
+      report.duplicates.where((l) => !takenOut(parseRepoRef(l))),
+      folderId,
+    );
     await _changed();
     return AddReport(
       added: report.added,
@@ -1340,6 +1366,80 @@ class AppState extends ChangeNotifier {
       failed: report.failed,
       joined: joined,
       untried: report.untried,
+    );
+  }
+
+  /// Puts the library's projects behind [links] into [folderId] as well.
+  /// Returns how many were not in it.
+  int _join(Iterable<String> links, String folderId) {
+    var joined = 0;
+    for (final link in links) {
+      final ref = parseRepoRef(link);
+      final p = ref == null ? null : byId(ref.id);
+      if (p == null || p.folderIds.contains(folderId)) continue;
+      _markRemoved(p.id, folderId, on: false);
+      _edit(
+        p.id,
+        (now) => now.copyWith(folderIds: [...now.folderIds, folderId]),
+      );
+      joined++;
+    }
+    return joined;
+  }
+
+  /// Adds repository links to folders, by folder name. One that exists is
+  /// used, and a new one that nothing went into is not kept. A link under two
+  /// names is added once and goes into both, and one under '' into no folder.
+  /// [onProgress] hears how many links
+  /// it is through, and [stop] ends the run early: what is in stays in.
+  Future<AddReport> addToFolders(
+    Map<String, List<String>> picks, {
+    void Function(int done)? onProgress,
+    bool Function()? stop,
+  }) async {
+    final added = <String>[];
+    final duplicates = <String>[];
+    final invalid = <String>[];
+    final failed = <String, String>{};
+    final untried = <String>[];
+    var joined = 0;
+    final limits = <String, HostError>{};
+    // Each repo once: the rest only join a folder.
+    final seen = <String>{};
+    String key(String link) => parseRepoRef(link)?.id ?? link;
+    for (final MapEntry(key: name, value: links) in picks.entries) {
+      final before = seen.length;
+      final again = links.where((l) => seen.contains(key(l))).toList();
+      final fresh = links.where((l) => seen.add(key(l))).toList();
+      final wanted = name.trim().toLowerCase();
+      final old = _folders
+          .where((f) => f.name.toLowerCase() == wanted)
+          .firstOrNull;
+      final id = wanted.isEmpty ? null : old?.id ?? await createFolder(name);
+      final report = await addLinks(
+        fresh.join('\n'),
+        folderId: id,
+        onProgress: (done, _) => onProgress?.call(before + done),
+        stop: stop,
+        limits: limits,
+      );
+      added.addAll(report.added);
+      duplicates.addAll(report.duplicates);
+      invalid.addAll(report.invalid);
+      failed.addAll(report.failed);
+      untried.addAll(report.untried);
+      if (id == null) continue;
+      joined += _join([...report.duplicates, ...again], id);
+      if (old == null && inFolder(id).isEmpty) await deleteFolder(id);
+    }
+    await _changed();
+    return AddReport(
+      added: added,
+      duplicates: duplicates,
+      invalid: invalid,
+      failed: failed,
+      joined: joined,
+      untried: untried,
     );
   }
 

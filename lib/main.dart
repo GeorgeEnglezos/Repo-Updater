@@ -20,6 +20,7 @@ import 'services/hosts.dart';
 import 'services/installer.dart' show androidInstaller;
 import 'services/library_store.dart';
 import 'services/library_turn.dart';
+import 'services/quick_finds.dart';
 import 'services/self_update.dart';
 import 'services/settings.dart';
 import 'services/system_notifications.dart';
@@ -74,6 +75,7 @@ Future<AppState> _loadState(
     // Signed in like the library's checks, for the higher rate limit.
     fetchSelf: () =>
         state.checkerFor(state.settings).hosts[Host.github]!.fetch(selfRepo),
+    fetchQuickFinds: () => loadQuickFinds(client, rootBundle),
     background: turn != null,
     takeShared: isAndroid && turn == null
         ? () => androidInstaller.invokeMethod<String>('takeShared')

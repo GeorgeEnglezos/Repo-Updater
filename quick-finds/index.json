@@ -1,0 +1,12 @@
+{
+  "groups": [
+    "pc-tools.json",
+    "pc-gaming.json",
+    "media-desktop.json",
+    "emulators-pc.json",
+    "android-apps.json",
+    "music-android.json",
+    "video-android.json",
+    "emulators-android.json"
+  ]
+}

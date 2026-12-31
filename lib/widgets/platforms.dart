@@ -1,7 +1,9 @@
+import 'package:flutter/widgets.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
 import '../models/project.dart';
 import '../services/asset_picker.dart';
+import '../theme/ui_tokens.dart';
 
 /// Display names of the OS ids from `releaseOses`, in the same order.
 const osLabels = {
@@ -61,6 +63,40 @@ const osIcons = {
   Os.android: FontAwesomeIcons.android,
   Os.ios: FontAwesomeIcons.appStoreIos,
 };
+
+/// A brand icon per host. Codeberg has none of its own there, and runs Forgejo.
+const hostIcons = {
+  Host.github: FontAwesomeIcons.github,
+  Host.gitlab: FontAwesomeIcons.gitlab,
+  Host.codeberg: FontAwesomeIcons.forgejo,
+  Host.forgejo: FontAwesomeIcons.forgejo,
+};
+
+/// An icon for each of [oses], as large as the text around it.
+class OsIcons extends StatelessWidget {
+  const OsIcons(this.oses, {super.key, this.color});
+
+  final Iterable<String> oses;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.textScalerOf(context).scale(UiSize.iconSmall);
+    return Wrap(
+      spacing: UiSpace.xs,
+      runSpacing: UiSpace.xs,
+      children: [
+        for (final os in oses)
+          FaIcon(
+            osIcons[os],
+            key: ValueKey('os-$os'),
+            size: size,
+            color: color ?? context.ui.foreground,
+          ),
+      ],
+    );
+  }
+}
 
 /// Whether [os] is the only one ticked. One always stays ticked, so that
 /// one can't be unticked.

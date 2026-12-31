@@ -343,3 +343,34 @@ class BusySpinner extends StatelessWidget {
     child: CircularProgressIndicator(strokeWidth: 2),
   );
 }
+
+/// A quiet box for a side remark with a button, where [InfoBanner] would shout.
+class MutedNote extends StatelessWidget {
+  const MutedNote({super.key, required this.child, required this.action});
+
+  final Widget child;
+  final Widget action;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: context.ui.muted,
+      borderRadius: BorderRadius.circular(UiRadius.control),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(
+        UiSpace.md,
+        UiSpace.sm,
+        UiSpace.sm,
+        UiSpace.sm,
+      ),
+      child: Row(
+        spacing: UiSpace.sm,
+        children: [
+          Expanded(child: child),
+          action,
+        ],
+      ),
+    ),
+  );
+}

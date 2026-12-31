@@ -15,6 +15,8 @@ lib/
 test/                  # Unit and widget tests, mirroring lib/
 windows/ linux/ macos/ android/   # Platform runners; windows/installer.iss is the Inno Setup script,
                                   # linux/packaging/ has the Linux .desktop file and install.sh
+quick-finds/           # The Quick finds lists, one JSON file per group, and their logos
+tool/quick_finds.dart  # Updates the lists' stars, descriptions, platforms and logos; run by hand
 packages/apk_session/  # Android plugin: installs APKs through PackageInstaller sessions. A plugin so the background check's engine has it too
 ```
 
@@ -36,6 +38,7 @@ The UI never talks to the network or the disk directly. Screens and widgets read
 | `services/update_checker.dart` | Checks many projects at once with a per-host request limit |
 | `services/maturity.dart` | The wait time: which release counts as ready |
 | `services/asset_picker.dart` | Scores a release's files for this OS and CPU |
+| `services/quick_finds.dart` | Quick finds: reads the lists, holds the picks, searches the hosts and runs the add |
 | `services/downloads.dart` | The download queue: parallel downloads, resume, retries, SHA-256 checks |
 | `services/installer*.dart` | Detects the installer type, runs it or unpacks a portable app, shortcuts, undo |
 | `services/cleanup.dart` | Finds files in the download folder that no project uses |
@@ -44,6 +47,7 @@ The UI never talks to the network or the disk directly. Screens and widgets read
 | `services/notifications.dart`, `system_notifications.dart` | Notification content, action buttons and the platform plugin |
 | `screens/app_shell.dart` | Navigation (bottom bar, rail or sidebar by width) and the side panel |
 | `screens/library_screen.dart` | Library: list and grid views, folders, search, multi-select |
+| `screens/quick_finds_screen.dart` | Quick finds: a tab of apps per group, a search through them and the hosts, and the result of an add |
 | `screens/updates_screen.dart` | Ready, waiting and failed projects |
 | `screens/project_detail_screen.dart`, `project_tabs.dart` | README, Latest release, Releases and Settings tabs |
 | `screens/settings_screen.dart` | Settings pages |
@@ -77,6 +81,15 @@ The UI never talks to the network or the disk directly. Screens and widgets read
 | Where the library is | `library-folder.txt` in the app's support folder |
 | Downloads | The download folder, or a project's own folder |
 | Accounts | `flutter_secure_storage` |
+
+## Quick finds lists
+
+The app reads `quick-finds/index.json` and the files it names from the `main` branch, so a change there reaches every copy without a release. The copy built into the app stands in when that fails.
+
+- To add a project, add a line to a group's file with `repo` (`owner/name`, or a full link for another host), `about` and `platforms`. The app shows the project's own description, and `about` when that is over 60 characters or missing. `name` is only needed when the repository's own name reads badly.
+- A group shows its projects in the file's order, so put the best known first.
+- Then run `flutter test tool/quick_finds.dart`. It needs a signed-in GitHub CLI and FFmpeg. It fills in `platforms`, `stars` and the project's own `description`, fetches missing logos and lists projects that moved, closed or lost their files.
+- Logos ship with the app, so a new project shows a letter until the next release.
 
 ## Tests
 

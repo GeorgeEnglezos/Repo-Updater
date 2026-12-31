@@ -198,6 +198,38 @@ abstract interface class HostApi {
   Future<String?> readme(RepoRef ref);
 }
 
+/// A repository a search found.
+class RepoHit {
+  const RepoHit({
+    required this.ref,
+    required this.stars,
+    this.description = '',
+    this.archived = false,
+    this.picture,
+    this.files,
+  });
+
+  final RepoRef ref;
+  final int stars;
+  final String description;
+  final bool archived;
+
+  /// The address of the owner's picture.
+  final String? picture;
+
+  /// The file names of each of its newest releases, or null when they could
+  /// not be read.
+  final List<List<String>>? files;
+}
+
+/// What a search found, or why it found nothing.
+typedef SearchResult = ({List<RepoHit> hits, HostError? error});
+
+/// A host whose repositories can be searched. Never throws.
+abstract interface class RepoSearch {
+  Future<SearchResult> search(String words);
+}
+
 /// Thrown inside a fetch to stop early; [_JsonApi.fetch] turns it into a
 /// [FetchFailed]. Never leaves this file.
 class _Stop implements Exception {
@@ -211,7 +243,7 @@ class _Stop implements Exception {
 
 /// Shared HTTP plumbing: auth, timeouts, status mapping, decoding. Each
 /// host only describes its URLs and JSON shape in [load].
-abstract class _JsonApi implements HostApi {
+abstract class _JsonApi implements HostApi, RepoSearch {
   _JsonApi(
     this.client, {
     String? token,
@@ -272,6 +304,30 @@ abstract class _JsonApi implements HostApi {
   }
 
   Future<RepoInfo> load(RepoRef ref, bool allReleases);
+
+  Future<List<RepoHit>> _search(String words);
+
+  @override
+  Future<SearchResult> search(String words) async {
+    try {
+      return (hits: await _search(words), error: null);
+    } on Object catch (e) {
+      return (hits: const <RepoHit>[], error: _failure(e));
+    }
+  }
+
+  /// The file names of each release at [url]. Null when they can't be read:
+  /// the repository is worth showing anyway.
+  Future<List<List<String>>?> _newestFiles(String url) async {
+    try {
+      return [
+        for (final r in githubStyleReleases(await getJson(Uri.parse(url))))
+          [for (final a in r.assets) a.fileName],
+      ];
+    } on Object {
+      return null;
+    }
+  }
 
   Future<GroupResult> loadGroup(GroupRef group);
 
@@ -362,7 +418,10 @@ abstract class _JsonApi implements HostApi {
     String size = 'per_page',
   }) async {
     if (!all) {
-      return (await getJson(Uri.parse('$base/releases?$size=20')))! as List;
+      final newest =
+          (await getJson(Uri.parse('$base/releases?$size=$_newest')))! as List;
+      final stable = await _stableBehind(base, newest);
+      return [...newest, ?stable];
     }
     final releases = <Object?>[];
     for (var page = 1; page <= _maxPages; page++) {
@@ -373,6 +432,25 @@ abstract class _JsonApi implements HostApi {
       releases.addAll(batch);
     }
     return releases;
+  }
+
+  /// How many releases a check reads.
+  static const _newest = 20;
+
+  /// The latest stable release, when a repo with frequent test builds pushed it
+  /// past the [newest] ones. Null when it isn't, or there is none.
+  Future<Object?> _stableBehind(String base, List<Object?> newest) async {
+    // GitLab marks no pre-releases, so its releases are all stable here.
+    final onlyTests = newest.cast<Map<String, Object?>>().every(
+      (r) => r['prerelease'] == true || r['draft'] == true,
+    );
+    if (newest.length < _newest || !onlyTests) return null;
+    try {
+      return await getJson(Uri.parse('$base/releases/latest'));
+    } on _Stop catch (s) {
+      if (s.error.kind == HostErrorKind.notFound) return null;
+      rethrow;
+    }
   }
 
   Future<Object?> getJson(Uri url) async => jsonDecode((await send(url)).body);
@@ -632,6 +710,82 @@ class GitHubApi extends _JsonApi {
     return allLinks('$home/users/$name/$list?per_page=100', 'html_url');
   }
 
+  /// Signed in, one request answers for the repositories and their files.
+  /// Without, each repository's files take one of the 60 an hour, so fewer
+  /// are read.
+  @override
+  Future<List<RepoHit>> _search(String words) async {
+    // As a backup it would only join after the many requests it can save.
+    if (source != GitHubSource.api && savedToken == null) _cliFirst = true;
+    if ((await _signIns()).isNotEmpty) {
+      try {
+        return await _searchSignedIn(words);
+      } on _Stop catch (s) {
+        // A sign-in that turned out dead, or can't see one of the results,
+        // leaves the plain search.
+        if (s.error.temporary && (await _signIns()).isNotEmpty) rethrow;
+      }
+    }
+    final found =
+        await getJson(
+              Uri.parse(
+                '$home/search/repositories?per_page=10'
+                '&q=${Uri.encodeQueryComponent(words)}',
+              ),
+            )
+            as Map<String, Object?>;
+    return Future.wait([
+      for (final r in (found['items']! as List).cast<Map<String, Object?>>())
+        () async {
+          final owner = r['owner']! as Map;
+          final ref = RepoRef(
+            Host.github,
+            owner['login']! as String,
+            r['name']! as String,
+          );
+          return RepoHit(
+            ref: ref,
+            stars: r['stargazers_count'] as int? ?? 0,
+            description: r['description'] as String? ?? '',
+            archived: r['archived'] == true,
+            picture: owner['avatar_url'] as String?,
+            files: await _newestFiles(
+              '$home/repos/${ref.owner}/${ref.name}/releases?per_page=5',
+            ),
+          );
+        }(),
+    ]);
+  }
+
+  Future<List<RepoHit>> _searchSignedIn(String words) async {
+    final data = await _graphql(_searchQuery, {'words': words});
+    return [
+      for (final r in ((data['search']! as Map)['nodes']! as List))
+        if (r case {
+          'name': final String name,
+          'owner': {'login': final String owner, 'avatarUrl': final picture},
+        })
+          RepoHit(
+            ref: RepoRef(Host.github, owner, name),
+            stars: r['stargazerCount'] as int? ?? 0,
+            description: r['description'] as String? ?? '',
+            archived: r['isArchived'] == true,
+            picture: picture as String?,
+            files: switch (r['latestRelease']) {
+              {'releaseAssets': {'nodes': final List<Object?> files}} => [
+                [for (final f in files) (f! as Map)['name']! as String],
+              ],
+              // Only test builds: asking for those too takes twice as long.
+              _
+                  when ((r['releases'] as Map?)?['totalCount'] as int? ?? 0) >
+                      0 =>
+                null,
+              _ => const [],
+            },
+          ),
+    ];
+  }
+
   /// [login]'s star lists. Never throws.
   Future<StarListsResult> starLists(String login) async {
     try {
@@ -743,6 +897,23 @@ class GitHubApi extends _JsonApi {
     return (json['data']! as Map).cast<String, Object?>();
   }
 
+  static const _searchQuery = r'''
+query($words: String!) {
+  search(query: $words, type: REPOSITORY, first: 30) {
+    nodes {
+      ... on Repository {
+        name
+        owner { login avatarUrl(size: 96) }
+        description
+        stargazerCount
+        isArchived
+        latestRelease { releaseAssets(first: 100) { nodes { name } } }
+        releases { totalCount }
+      }
+    }
+  }
+}''';
+
   static const _listsQuery = r'''
 query($login: String!, $after: String) {
   user(login: $login) {
@@ -824,6 +995,39 @@ class ForgejoApi extends _JsonApi {
   );
 
   @override
+  Future<List<RepoHit>> _search(String words) async {
+    final found =
+        await getJson(
+              Uri.parse(
+                '$home/api/v1/repos/search?sort=stars&order=desc&limit=10'
+                '&q=${Uri.encodeQueryComponent(words)}',
+              ),
+            )
+            as Map<String, Object?>;
+    return Future.wait([
+      for (final r in (found['data']! as List).cast<Map<String, Object?>>())
+        () async {
+          final owner = r['owner']! as Map;
+          final login = owner['login']! as String;
+          final name = r['name']! as String;
+          final own = r['avatar_url'] as String? ?? '';
+          return RepoHit(
+            ref: RepoRef(Host.codeberg, login, name),
+            stars: r['stars_count'] as int? ?? 0,
+            description: r['description'] as String? ?? '',
+            archived: r['archived'] == true,
+            picture: own.isEmpty ? owner['avatar_url'] as String? : own,
+            files: r['release_counter'] == 0
+                ? const []
+                : await _newestFiles(
+                    '$home/api/v1/repos/$login/$name/releases?limit=5',
+                  ),
+          );
+        }(),
+    ]);
+  }
+
+  @override
   Future<RepoInfo> load(RepoRef ref, bool allReleases) async {
     final base = '${_base(ref)}/api/v1/repos/${ref.owner}/${ref.name}';
     final r = await getJson(Uri.parse(base)) as Map<String, Object?>;
@@ -876,6 +1080,76 @@ class GitLabApi extends _JsonApi {
         '?include_subgroups=true&with_shared=false&per_page=100',
     'web_url',
   );
+
+  /// One request answers for the projects and their files. It goes without
+  /// the sign-in: GraphQL calls a token that may not read the API dead, though
+  /// it is good for the rest.
+  @override
+  Future<List<RepoHit>> _search(String words) async {
+    final answer = await _sendAs(
+      null,
+      Uri.parse('$home/api/graphql').replace(
+        queryParameters: {
+          'query': _searchQuery,
+          'variables': jsonEncode({'words': words}),
+        },
+      ),
+    );
+    final json = jsonDecode(answer.body) as Map<String, Object?>;
+    final projects = (json['data']! as Map)['projects']! as Map;
+    return [
+      for (final p in (projects['nodes']! as List).cast<Map<String, Object?>>())
+        if ((p['fullPath']! as String).split('/') case [
+          ...final owner,
+          final name,
+        ])
+          RepoHit(
+            ref: RepoRef(Host.gitlab, owner.join('/'), name),
+            stars: p['starCount'] as int? ?? 0,
+            description: p['description'] as String? ?? '',
+            archived: p['archived'] == true,
+            picture: p['avatarUrl'] as String?,
+            files: _filesIn(p['releases']),
+          ),
+    ];
+  }
+
+  /// Null when the project shows its releases to members only.
+  static List<List<String>>? _filesIn(Object? releases) => releases is! Map
+      ? null
+      : [
+          for (final r in releases['nodes']! as List)
+            if (r case {
+              'upcomingRelease': != true,
+              'assets': {'links': {'nodes': final List<Object?> links}},
+            })
+              [
+                for (final l in links.cast<Map<Object?, Object?>>())
+                  _linkFileName(
+                    l['name']! as String,
+                    l['url'] as String? ?? '',
+                  ),
+              ],
+        ];
+
+  static const _searchQuery = r'''
+query($words: String!) {
+  projects(search: $words, sort: "stars_desc", first: 20) {
+    nodes {
+      fullPath
+      starCount
+      archived
+      description
+      avatarUrl
+      releases(first: 3) {
+        nodes {
+          upcomingRelease
+          assets { links { nodes { name url } } }
+        }
+      }
+    }
+  }
+}''';
 
   @override
   Future<RepoInfo> load(RepoRef ref, bool allReleases) async {

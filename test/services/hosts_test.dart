@@ -78,6 +78,53 @@ void main() {
     },
   );
 
+  group('a stable release behind the newest test builds', () {
+    Map<String, Object> release(String tag, {bool test = false}) => {
+      'tag_name': tag,
+      'published_at': '2026-11-01T10:00:00Z',
+      'prerelease': test,
+      'draft': false,
+      'assets': <Object>[],
+    };
+    final tests = [for (var i = 0; i < 20; i++) release('t$i', test: true)];
+
+    Future<(List<String>, int)> ask(List<Object> page, {Object? latest}) async {
+      final seen = <http.Request>[];
+      final result = await GitHubApi(
+        fake({
+          '/releases/latest': ?latest,
+          '/releases?': page,
+          '/repos/nova-labs/pixelforge': ghRepo,
+        }, seen: seen),
+      ).fetch(ref);
+      final asked = seen.where((r) => r.url.path.endsWith('/latest')).length;
+      return (
+        [for (final r in (result as Fetched).info.releases) r.tag],
+        asked,
+      );
+    }
+
+    test('is asked for and added', () async {
+      final (tags, asked) = await ask(tests, latest: release('v2'));
+      expect(tags, hasLength(21));
+      expect(tags, contains('v2'));
+      expect(asked, 1);
+    });
+
+    test('may not exist', () async {
+      final none = http.Response('{}', 404);
+      final (tags, asked) = await ask(tests, latest: none);
+      expect((tags.length, asked), (20, 1));
+    });
+
+    test('is not asked for when the page has one or shows them all', () async {
+      final latest = release('v2');
+      final mixed = [...tests.skip(1), release('v1')];
+      expect((await ask(mixed, latest: latest)).$2, 0);
+      expect((await ask([...tests.skip(1)], latest: latest)).$2, 0);
+    });
+  });
+
   test('README comes back as raw text, or null when there is none', () async {
     final seen = <http.Request>[];
     final gh = GitHubApi(
@@ -1238,6 +1285,230 @@ void main() {
       final [ra, rb] = await Future.wait([api.fetch(a), api.fetch(b)]);
       expect(ra, isA<Fetched>());
       expect(rb, isA<Fetched>());
+    });
+  });
+
+  group('search', () {
+    Map<String, Object?> repo(String name) => {
+      'name': name,
+      'owner': {'login': 'Acme', 'avatar_url': 'https://pics/$name'},
+      'description': name == 'bare' ? null : 'About $name',
+      'stargazers_count': 5,
+      'archived': name == 'bare',
+    };
+    final plain = {
+      '/search/repositories': {
+        'items': [repo('app'), repo('bare'), repo('busy')],
+      },
+      '/repos/Acme/app/releases': ghReleases,
+      '/repos/Acme/bare/releases': <Object>[],
+      '/repos/Acme/busy/releases': http.Response('', 429),
+    };
+    final signedIn = {
+      'data': {
+        'search': {
+          'nodes': [
+            {
+              'name': 'app',
+              'owner': {'login': 'Acme', 'avatarUrl': 'https://pics/app'},
+              'description': 'About app',
+              'stargazerCount': 7,
+              'isArchived': false,
+              'latestRelease': {
+                'releaseAssets': {
+                  'nodes': [
+                    {'name': 'a.exe'},
+                  ],
+                },
+              },
+              'releases': {'totalCount': 3},
+            },
+            for (final (name, releases) in [('tests', 2), ('bare', 0)])
+              {
+                'name': name,
+                'owner': {'login': 'Acme', 'avatarUrl': 'https://pics/app'},
+                'stargazerCount': 1,
+                'latestRelease': null,
+                'releases': {'totalCount': releases},
+              },
+            // What the sign-in may not see.
+            null,
+          ],
+        },
+      },
+    };
+
+    test('GitLab answers for the files in the same request', () async {
+      final seen = <http.Request>[];
+      Map<String, Object?> project(String path, Object? releases) => {
+        'fullPath': path,
+        'starCount': 3,
+        'archived': true,
+        'description': null,
+        'avatarUrl': null,
+        'releases': releases,
+      };
+      final r = await GitLabApi(
+        fake({
+          '/api/graphql': {
+            'data': {
+              'projects': {
+                'nodes': [
+                  project('group/sub/app', {
+                    'nodes': [
+                      {
+                        'upcomingRelease': true,
+                        'assets': {
+                          'links': {
+                            'nodes': [
+                              {'name': 'soon.exe', 'url': 'https://x/soon.exe'},
+                            ],
+                          },
+                        },
+                      },
+                      {
+                        'upcomingRelease': false,
+                        'assets': {
+                          'links': {
+                            'nodes': [
+                              {'name': 'Installer', 'url': 'https://x/a.exe'},
+                            ],
+                          },
+                        },
+                      },
+                    ],
+                  }),
+                  project('me/closed', null),
+                ],
+              },
+            },
+          },
+        }, seen: seen),
+        token: 't',
+      ).search('a & b');
+      expect(r.error, isNull);
+      expect(seen, hasLength(1));
+      expect(seen.single.headers, isNot(contains('Authorization')));
+      expect(jsonDecode(seen.single.url.queryParameters['variables']!), {
+        'words': 'a & b',
+      });
+      final [app, closed] = r.hits;
+      expect(app.ref, const RepoRef(Host.gitlab, 'group/sub', 'app'));
+      expect((app.stars, app.archived), (3, true));
+      expect(app.files, [
+        ['a.exe'],
+      ]);
+      expect(closed.files, isNull, reason: 'shown, but not checked');
+    });
+
+    test('Codeberg is asked for files only where there are releases', () async {
+      final seen = <http.Request>[];
+      Map<String, Object?> repo(String name, int releases, String picture) => {
+        'name': name,
+        'owner': {'login': 'acme', 'avatar_url': 'https://pics/acme'},
+        'stars_count': 4,
+        'avatar_url': picture,
+        'release_counter': releases,
+      };
+      final r = await ForgejoApi(
+        fake({
+          '/api/v1/repos/search': {
+            'data': [repo('app', 2, 'https://pics/app'), repo('bare', 0, '')],
+          },
+          '/api/v1/repos/acme/app/releases': <Object?>[],
+        }, seen: seen),
+      ).search('app');
+      expect(r.error, isNull);
+      expect(seen, hasLength(2));
+      expect(
+        [for (final h in r.hits) (h.ref.name, h.stars, h.picture)],
+        [('app', 4, 'https://pics/app'), ('bare', 4, 'https://pics/acme')],
+      );
+      expect(r.hits.last.files, isEmpty);
+    });
+
+    test('signed out, reads each repository\'s files on its own', () async {
+      final seen = <http.Request>[];
+      final r = await GitHubApi(fake(plain, seen: seen)).search('a & b');
+      expect(r.error, isNull);
+      expect(seen.first.url.queryParameters['q'], 'a & b');
+      expect(seen, hasLength(4));
+      final [app, bare, busy] = r.hits;
+      expect(app.ref, const RepoRef(Host.github, 'acme', 'app'));
+      expect(
+        (app.stars, app.archived, app.picture),
+        (5, false, 'https://pics/app'),
+      );
+      expect(app.files!.first, contains('app-x64-setup.exe'));
+      expect((bare.description, bare.archived), ('', true));
+      expect(bare.files, isEmpty);
+      expect(busy.files, isNull, reason: 'shown, but not checked');
+    });
+
+    test('signed in, one request does', () async {
+      final seen = <http.Request>[];
+      final r = await GitHubApi(
+        fake({'/graphql': signedIn}, seen: seen),
+        token: 't',
+      ).search('app');
+      expect(seen, hasLength(1));
+      expect(
+        jsonDecode(seen.single.body),
+        containsPair('variables', {'words': 'app'}),
+      );
+      expect(r.hits.first.stars, 7);
+      expect(
+        [for (final h in r.hits) h.files],
+        [
+          [
+            ['a.exe'],
+          ],
+          null,
+          isEmpty,
+        ],
+        reason: 'test builds alone are not looked into',
+      );
+    });
+
+    test('a dead sign-in or an odd answer leaves the plain search', () async {
+      for (final answer in <Object>[
+        http.Response('', 401),
+        {
+          'errors': [
+            {'type': 'FORBIDDEN'},
+          ],
+        },
+      ]) {
+        final r = await GitHubApi(
+          fake({'/graphql': answer, ...plain}),
+          token: 't',
+        ).search('app');
+        expect(r.error, isNull);
+        expect(r.hits, hasLength(3));
+      }
+    });
+
+    test('a used up limit is an error with its end', () async {
+      final limited = http.Response(
+        '',
+        403,
+        headers: {
+          'x-ratelimit-remaining': '0',
+          'x-ratelimit-reset': '1800000000',
+        },
+      );
+      for (final (token, route) in [
+        (null, '/search/repositories'),
+        ('t', '/graphql'),
+      ]) {
+        final r = await GitHubApi(
+          fake({route: limited}),
+          token: token,
+        ).search('app');
+        expect(r.hits, isEmpty);
+        expect(r.error!.kind, HostErrorKind.rateLimited);
+        expect(r.error!.resetAt, isNotNull);
+      }
     });
   });
 }

@@ -15,6 +15,7 @@ import 'package:repo_updater/services/hosts.dart';
 import 'package:repo_updater/services/installer.dart';
 import 'package:repo_updater/services/library_store.dart';
 import 'package:repo_updater/services/notifications.dart';
+import 'package:repo_updater/services/quick_finds.dart';
 import 'package:repo_updater/services/repo_ref.dart';
 import 'package:repo_updater/services/update_checker.dart';
 
@@ -110,6 +111,16 @@ Release rel(
   tag: tag,
   publishedAt: fixedNow.subtract(age),
   assets: [for (final f in files) Asset(fileName: f, sizeBytes: 1000000)],
+);
+
+/// A release with one file for each desktop OS, each with an address.
+Release downloadableRelease() => Release(
+  tag: 'v1.0.0',
+  publishedAt: fixedNow.subtract(const Duration(days: 9)),
+  assets: [
+    for (final f in ['app-x64-setup.exe', 'app-x86_64.AppImage', 'app.dmg'])
+      Asset(fileName: f, sizeBytes: 4, url: 'https://dl/$f'),
+  ],
 );
 
 Project fixtureProject(
@@ -222,6 +233,7 @@ AppState stateWith({
   Future<bool> Function()? notificationsAllowed,
   Future<bool> Function()? isMetered,
   Future<FetchResult> Function()? fetchSelf,
+  Future<QuickList> Function()? fetchQuickFinds,
   Future<String?> Function()? takeShared,
   DownloadService? downloads,
   InstallService? installs,
@@ -248,11 +260,34 @@ AppState stateWith({
     notificationsAllowed: notificationsAllowed,
     isMetered: isMetered,
     fetchSelf: fetchSelf,
+    fetchQuickFinds: fetchQuickFinds,
     takeShared: takeShared,
     downloads: downloads,
     installs: installs,
   );
 }
+
+/// Two groups for a PC and one for a phone. `both` is in two of them.
+final quickGroups = [
+  QuickGroup.parse('pc-tools', '''
+{"name": "PC tools", "about": "Small helpers", "platforms": ["windows", "linux"],
+ "repos": [
+  {"repo": "acme/alpha", "about": "Finds files", "platforms": ["windows"]},
+  {"repo": "acme/both", "name": "Both Ways", "platforms": ["windows", "linux"]},
+  {"repo": "acme/penguin", "about": "Linux only", "platforms": ["linux"]}
+ ]}''')!,
+  QuickGroup.parse('media', '''
+{"name": "Media", "about": "Watch and listen", "platforms": ["windows"],
+ "repos": [
+  {"repo": "acme/both", "name": "Both Ways", "platforms": ["windows"]},
+  {"repo": "acme/player", "about": "Plays music", "platforms": ["windows"]}
+ ]}''')!,
+  QuickGroup.parse('phone', '''
+{"name": "Phone apps", "about": "For your phone", "platforms": ["android"],
+ "repos": [
+  {"repo": "acme/pocket", "about": "Notes", "platforms": ["android"]}
+ ]}''')!,
+];
 
 /// Answers from a fixed table or with an error, and records what it was asked.
 class FakeHost implements HostApi {
@@ -308,6 +343,36 @@ class FakeHost implements HostApi {
     return Fetched(info);
   }
 }
+
+/// Also answers searches, from [found] by what was searched for.
+class SearchHost extends FakeHost implements RepoSearch {
+  SearchHost(this.found, [super.byName = const {}]);
+
+  /// A [SearchResult], or a future of one.
+  final Map<String, FutureOr<SearchResult>> found;
+  final searches = <String>[];
+
+  @override
+  Future<SearchResult> search(String words) async {
+    searches.add(words);
+    return await found[words] ?? (hits: const <RepoHit>[], error: null);
+  }
+}
+
+RepoHit hit(
+  String name, {
+  String owner = 'acme',
+  int stars = 1200,
+  List<String>? files = const ['app-setup.exe'],
+  bool archived = false,
+  Host host = Host.github,
+}) => RepoHit(
+  ref: RepoRef(host, owner, name),
+  stars: stars,
+  description: 'About $name',
+  archived: archived,
+  files: files == null ? null : [files],
+);
 
 /// Holds every answer until [gate] completes, to test edits made mid-check.
 class SlowHost extends FakeHost {

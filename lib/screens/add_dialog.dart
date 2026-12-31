@@ -9,6 +9,8 @@ import '../theme/ui_tokens.dart';
 import '../widgets/import_progress.dart';
 import '../widgets/link_adder.dart';
 import '../widgets/phone_sheet.dart';
+import '../widgets/quick_find_list.dart' show LogoStack;
+import '../widgets/status.dart';
 
 /// Names the Add dialog's route, for a share that replaces one already open.
 const addRoute = 'add';
@@ -17,25 +19,28 @@ const addRoute = 'add';
 /// checked against its host before it is added; the dialog then says what
 /// happened to every line. A phone's width gets a bottom sheet that rides
 /// above the keyboard instead. [links] start in the field, for ones another
-/// app shared.
+/// app shared. [onFinds] opens Quick finds; without it that isn't offered.
 Future<void> showAddDialog(
   BuildContext context,
   AppState state, {
   String? folderId,
   String? links,
+  VoidCallback? onFinds,
 }) {
   const route = RouteSettings(name: addRoute);
-  if (context.layout == UiLayout.phone) {
-    return showPhoneSheet(
-      route: route,
-      context,
-      _AddDialog(state: state, folderId: folderId, links: links, sheet: true),
-    );
-  }
+  final sheet = context.layout == UiLayout.phone;
+  final dialog = _AddDialog(
+    state: state,
+    folderId: folderId,
+    links: links,
+    onFinds: onFinds,
+    sheet: sheet,
+  );
+  if (sheet) return showPhoneSheet(context, dialog, route: route);
   return showDialog<void>(
     context: context,
     routeSettings: route,
-    builder: (_) => _AddDialog(state: state, folderId: folderId, links: links),
+    builder: (_) => dialog,
   );
 }
 
@@ -44,12 +49,14 @@ class _AddDialog extends StatefulWidget {
     required this.state,
     this.folderId,
     this.links,
+    this.onFinds,
     this.sheet = false,
   });
 
   final AppState state;
   final String? folderId;
   final String? links;
+  final VoidCallback? onFinds;
 
   /// Laid out for a bottom sheet rather than a dialog.
   final bool sheet;
@@ -108,6 +115,17 @@ class _AddDialogState extends State<_AddDialog> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (widget.onFinds case final onFinds?) ...[
+          _FindsOffer(
+            onBrowse: busy
+                ? null
+                : () {
+                    Navigator.pop(context);
+                    onFinds();
+                  },
+          ),
+          const SizedBox(height: UiSpace.md),
+        ],
         const Text('Paste links, one per line'),
         const SizedBox(height: UiSpace.xs),
         AddOnCtrlEnter(
@@ -240,6 +258,39 @@ class _AddDialogState extends State<_AddDialog> {
       );
     }
     return PhoneSheet(title: title, actions: actions, child: body);
+  }
+}
+
+/// The way to Quick finds, for someone with no link at hand.
+class _FindsOffer extends StatelessWidget {
+  const _FindsOffer({required this.onBrowse});
+
+  final VoidCallback? onBrowse;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    return MutedNote(
+      action: OutlinedButton(onPressed: onBrowse, child: const Text('Browse')),
+      child: Row(
+        spacing: UiSpace.sm,
+        children: [
+          LogoStack.samples(3, on: t.muted),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Quick finds',
+                  style: t.label.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Text('Popular apps in groups', style: t.caption),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

@@ -24,6 +24,7 @@ A desktop and Android app that keeps the programs you get from GitHub, GitLab, C
 Repo Updater groups, downloads, installs and updates all the git projects you want to follow:
 
 - **Add projects** by link, paste many links at once, or import a user's repositories, your starred repositories, a GitHub star list or a GitLab group.
+- **Quick finds**: pick from groups of popular apps, and they are added and sorted into folders for you. Press Enter in its search to look through GitHub, GitLab and Codeberg too.
 - **Check for updates** on launch, on a schedule or by hand.
 - Set a wait time, so a release counts only after it has been out for a while. A release that gets pulled within that time never reaches you.
 - The app **picks the right file for your OS and CPU** from each release. When several fit equally it asks, and remembers the one you choose.
@@ -181,6 +182,7 @@ Report bugs in [Issues](../../issues) with steps to reproduce. Feature ideas and
 ## Credits
 
 - [Fira Sans and Fira Code](https://github.com/mozilla/Fira) fonts, under the SIL Open Font License
+- The logos in Quick finds belong to their projects. A project being listed doesn't mean it endorses Repo Updater, or that its files were checked.
 
 ## License
 

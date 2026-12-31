@@ -1,0 +1,31 @@
+{
+  "name": "Media (desktop)",
+  "about": "Watch, listen, record and edit",
+  "platforms": ["windows", "linux", "macos"],
+  "repos": [
+    { "repo": "yt-dlp/yt-dlp", "about": "Download video and audio from many sites", "platforms": ["windows", "macos"], "stars": 219844, "description": "A feature-rich command-line audio/video downloader" },
+    { "repo": "obsproject/obs-studio", "name": "OBS Studio", "about": "Record and stream your screen", "platforms": ["windows", "linux", "macos"], "stars": 82069, "description": "OBS Studio - Free and open source software for live streaming and screen recording" },
+    { "repo": "upscayl/upscayl", "about": "Make small pictures larger with AI", "platforms": ["windows", "linux", "macos"], "stars": 55366, "description": "🆙 Upscayl - #1 Free and Open Source AI Image Upscaler for Linux, MacOS and Windows." },
+    { "repo": "team-spotube/spotube", "about": "Music streaming player", "platforms": ["windows", "linux", "macos", "android"], "stars": 51675, "description": "🎧 Open source music streaming app! Available for both desktop & mobile!" },
+    { "repo": "mpv-player/mpv", "about": "Light, fast video player", "platforms": ["windows", "macos"], "stars": 38908, "description": "🎥 Command line media player" },
+    { "repo": "pear-devs/pear-desktop", "about": "YouTube Music on the desktop", "platforms": ["windows", "linux", "macos"], "stars": 34319, "description": "Pear 🍐 is extension for music player" },
+    { "repo": "https://codeberg.org/tenacityteam/tenacity", "name": "Tenacity", "about": "Record and edit audio", "platforms": ["windows", "linux", "macos"], "stars": 1130, "description": "Tenacity is an easy-to-use, privacy-friendly, FLOSS, cross-platform multi-track audio editor for Windows, macOS, Linux, and other operating systems" },
+    { "repo": "https://codeberg.org/mikf/gallery-dl", "about": "Download picture galleries", "platforms": ["windows"], "stars": 641, "description": "Command-line program to download image galleries and collections from several image hosting sites" },
+    { "repo": "HandBrake/HandBrake", "about": "Convert video files", "platforms": ["windows", "macos"], "stars": 25696, "description": "HandBrake's development repository" },
+    { "repo": "FreeTubeApp/FreeTube", "about": "Private YouTube player", "platforms": ["windows", "linux", "macos"], "stars": 22841, "description": "An Open Source YouTube app for privacy" },
+    { "repo": "audacity/audacity", "about": "Record and edit sound", "platforms": ["windows", "linux", "macos"], "stars": 19526, "description": "Audio Editor" },
+    { "repo": "mltframework/shotcut", "about": "Video editor", "platforms": ["windows", "linux", "macos"], "stars": 16123, "description": "cross-platform (Qt), open-source (GPLv3) video editor" },
+    { "repo": "musescore/MuseScore", "about": "Write sheet music", "platforms": ["windows", "linux", "macos"], "stars": 15729, "description": "MuseScore is an open source and free music notation software. For support, contribution, bug reports, visit MuseScore.org. Fork and make pull requests!" },
+    { "repo": "SubtitleEdit/subtitleedit", "about": "Create and fix subtitles", "platforms": ["windows", "linux", "macos"], "stars": 15536, "description": "the subtitle editor :)" },
+    { "repo": "darktable-org/darktable", "about": "Edit raw photos", "platforms": ["windows", "linux", "macos"], "stars": 13899, "description": "darktable is an open source photography workflow application and raw developer" },
+    { "repo": "Anjok07/ultimatevocalremovergui", "about": "Split vocals from music", "platforms": ["windows", "macos"], "stars": 28451, "description": "GUI for a Vocal Remover that uses Deep Neural Networks." },
+    { "repo": "k4yt3x/video2x", "about": "Upscale video with AI", "platforms": ["windows", "linux"], "stars": 23361, "description": "A machine learning-based video super resolution and frame interpolation framework. Est. Hack the Valley II, 2018." },
+    { "repo": "nukeop/nuclear", "about": "Music player that finds free sources", "platforms": ["windows", "linux", "macos"], "stars": 19259, "description": "Streaming music player that finds free music for you" },
+    { "repo": "Tyrrrz/YoutubeDownloader", "about": "Save YouTube videos", "platforms": ["windows", "macos"], "stars": 17008, "description": "Downloads videos and playlists from YouTube" },
+    { "repo": "clsid2/mpc-hc", "about": "Classic light video player", "platforms": ["windows"], "stars": 16566, "description": "Media Player Classic" },
+    { "repo": "d2phap/ImageGlass", "about": "Fast picture viewer", "platforms": ["windows", "linux"], "stars": 15553, "description": "🏞 A fast, open-source, modern image viewer for 90+ formats – including WEBP, GIF, SVG, AVIF, JXL, HEIC and more – built for smooth browsing across Windows, macOS, and Linux." },
+    { "repo": "maxrave-dev/SimpMusic", "about": "YouTube Music player", "platforms": ["windows", "linux", "macos", "android"], "stars": 15397, "description": "A cross-platform music app using YouTube Music for backend" },
+    { "repo": "Aleksoid1978/MPC-BE", "about": "Light video player", "platforms": ["windows"], "stars": 4914, "description": "MPC-BE – универсальный проигрыватель аудио и видеофайлов для операционной системы Windows." },
+    { "repo": "digimezzo/dopamine", "about": "Clean music player", "platforms": ["windows", "linux", "macos"], "stars": 2508, "description": "The audio player that keeps it simple" }
+  ]
+}

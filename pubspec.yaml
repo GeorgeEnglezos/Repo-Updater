@@ -44,6 +44,8 @@ flutter:
     - assets/fonts/OFL-FiraSans.txt
     - assets/fonts/OFL-FiraCode.txt
     - assets/tray/
+    - quick-finds/
+    - quick-finds/logos/
 
   fonts:
     - family: FiraSans

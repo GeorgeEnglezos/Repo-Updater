@@ -1,0 +1,13 @@
+{
+  "name": "Video (Android)",
+  "about": "Watch and download videos on your phone",
+  "platforms": ["android"],
+  "repos": [
+    { "repo": "TeamNewPipe/NewPipe", "about": "Light YouTube player without ads", "platforms": ["android"], "stars": 41736, "description": "A libre lightweight streaming front-end for Android." },
+    { "repo": "yuliskov/SmartTube", "about": "YouTube for TVs and TV boxes", "platforms": ["android"], "stars": 37751, "description": "Browse media content with your own rules on Android TV" },
+    { "repo": "JunkFood02/Seal", "about": "Video and audio downloader", "platforms": ["android"], "stars": 32185, "description": "🦭 Video/Audio Downloader for Android, based on yt-dlp" },
+    { "repo": "deniscerri/ytdlnis", "about": "Video and audio downloader", "platforms": ["android"], "stars": 11975, "description": "Full-featured audio/video downloader for Android using yt-dlp" },
+    { "repo": "libre-tube/LibreTube", "about": "Private YouTube player", "platforms": ["android"], "stars": 13269, "description": "An alternative frontend for YouTube, for Android." },
+    { "repo": "InfinityLoop1308/PipePipe", "about": "YouTube, BiliBili and NicoNico without ads", "platforms": ["android"], "stars": 7623, "description": "An open-source Android streaming client for YouTube, BiliBili, NicoNico and more, with powerful customization, content filtering and plugin support." }
+  ]
+}

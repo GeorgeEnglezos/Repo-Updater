@@ -22,6 +22,8 @@ import '../widgets/platforms.dart';
 import '../widgets/project_actions.dart' show cardAction;
 import '../widgets/project_card.dart';
 import '../widgets/project_menu.dart';
+import '../widgets/quick_find_list.dart' show LogoStack;
+import '../widgets/search_field.dart';
 import '../widgets/segments.dart';
 import '../widgets/selection_bar.dart';
 import '../widgets/status.dart';
@@ -36,6 +38,7 @@ class LibraryScreen extends StatefulWidget {
     required this.onOpen,
     required this.onFolder,
     required this.onUpdates,
+    required this.onFinds,
     required this.onConnect,
     required this.searchFocus,
     required this.picked,
@@ -62,6 +65,9 @@ class LibraryScreen extends StatefulWidget {
 
   /// Shows the Updates page, from the phone's "not checked" chip.
   final VoidCallback onUpdates;
+
+  /// Shows Quick finds, from Add and from an empty library.
+  final VoidCallback onFinds;
 
   /// Opens Settings > Accounts, from the phone's rate limit card.
   final VoidCallback onConnect;
@@ -336,16 +342,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
             : state.inFolder(folder.id).length;
         final notice = state.notice;
 
-        void add() => showAddDialog(context, state, folderId: folder?.id);
+        void add() => showAddDialog(
+          context,
+          state,
+          folderId: folder?.id,
+          onFinds: widget.onFinds,
+        );
 
         final Widget content;
         if (state.projects.isEmpty && state.folders.isEmpty) {
           content = _Message(
             'Your library is empty',
-            'Add a GitHub, GitLab or Codeberg repository link to start tracking its releases.',
-            action: FilledButton(
-              onPressed: add,
-              child: const Text('Add repositories'),
+            'Pick from popular apps, or add a GitHub, GitLab or Codeberg link.',
+            top: LogoStack.samples(5),
+            action: Column(
+              spacing: UiSpace.sm,
+              children: [
+                FilledButton(
+                  onPressed: widget.onFinds,
+                  child: const Text('Browse Quick finds'),
+                ),
+                OutlinedButton(
+                  onPressed: add,
+                  child: const Text('Add repositories'),
+                ),
+              ],
             ),
           );
         } else if (results.isEmpty && _filtering) {
@@ -433,7 +454,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           Expanded(
                             child: state.projects.isEmpty
                                 ? const SizedBox.shrink()
-                                : _SearchField(
+                                : SearchField(
                                     search: _search,
                                     focus: widget.searchFocus,
                                     hint: folder == null
@@ -890,69 +911,6 @@ class _FolderChips extends StatelessWidget {
   );
 }
 
-class _SearchField extends StatelessWidget {
-  const _SearchField({
-    required this.search,
-    required this.focus,
-    required this.hint,
-  });
-
-  final TextEditingController search;
-  final FocusNode focus;
-  final String hint;
-
-  @override
-  Widget build(BuildContext context) {
-    final height = controlHeight(context);
-    final iconBox = BoxConstraints.tightFor(
-      width: UiSize.iconButton,
-      height: height,
-    );
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: Actions(
-          // Escape clears the text, and with none does what it does
-          // elsewhere.
-          actions: {
-            if (search.text.isNotEmpty)
-              DismissIntent: CallbackAction<DismissIntent>(
-                onInvoke: (_) {
-                  search.clear();
-                  return null;
-                },
-              ),
-          },
-          child: TextField(
-            controller: search,
-            focusNode: focus,
-            textAlignVertical: TextAlignVertical.center,
-            decoration: InputDecoration(
-              hintText: hint,
-              constraints: BoxConstraints.tightFor(height: height),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: UiSpace.md,
-              ),
-              prefixIcon: const Icon(Icons.search, size: UiSize.icon),
-              prefixIconConstraints: iconBox,
-              suffixIconConstraints: iconBox,
-              suffixIcon: search.text.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: 'Clear search',
-                      padding: EdgeInsets.zero,
-                      onPressed: search.clear,
-                      icon: const Icon(Icons.close, size: UiSize.icon),
-                    ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// Starts select mode. Off with nothing to pick.
 class _SelectButton extends StatelessWidget {
   const _SelectButton(this.onPressed, {this.short = false});
@@ -1360,8 +1318,9 @@ class _FolderSheet extends StatelessWidget {
 
 /// What the page says in place of projects when there are none to show.
 class _Message extends StatelessWidget {
-  const _Message(this.title, this.body, {this.action});
+  const _Message(this.title, this.body, {this.top, this.action});
 
+  final Widget? top;
   final String title;
   final String body;
   final Widget? action;
@@ -1374,6 +1333,10 @@ class _Message extends StatelessWidget {
         padding: const EdgeInsets.all(UiSpace.xxl),
         child: Column(
           children: [
+            if (top case final top?) ...[
+              top,
+              const SizedBox(height: UiSpace.md),
+            ],
             Text(title, style: t.pageTitle),
             const SizedBox(height: UiSpace.xs),
             Text(

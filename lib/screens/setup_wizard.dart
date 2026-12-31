@@ -7,11 +7,13 @@ import '../services/app_state.dart';
 import '../services/device.dart';
 import '../services/format.dart';
 import '../services/hosts.dart' show StarList;
+import '../services/quick_finds.dart';
 import '../services/repo_ref.dart';
 import '../theme/ui_tokens.dart';
 import '../widgets/accounts.dart' show showConnectDialog;
 import '../widgets/import_progress.dart';
 import '../widgets/link_adder.dart';
+import '../widgets/quick_find_list.dart';
 import '../widgets/setting_rows.dart';
 import '../widgets/status.dart';
 import 'add_dialog.dart';
@@ -74,6 +76,10 @@ class _SetupWizardState extends State<SetupWizard> {
   void initState() {
     super.initState();
     _had = {for (final p in widget.state.projects) p.id};
+    // Read ahead, so the groups are there when their step opens.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => widget.state.quickFinds.load(),
+    );
   }
 
   @override
@@ -99,7 +105,7 @@ class _SetupWizardState extends State<SetupWizard> {
   /// and the step stays so what came in can be looked over.
   Widget _mainButton(String step) {
     final waiting = step == _projectsTitle ? _adding.waiting : null;
-    if (step == _projectsTitle && _adding.busy) {
+    if (step == _projectsTitle && _adding.running) {
       return const FilledButton(onPressed: null, child: Text('Adding...'));
     }
     if (waiting != null) {
@@ -230,7 +236,7 @@ class _SetupWizardState extends State<SetupWizard> {
                           IconButton.filled(
                             tooltip: 'Add repositories',
                             icon: const Icon(Icons.add),
-                            onPressed: _adding.busy
+                            onPressed: _adding.running
                                 ? null
                                 : () => showAddDialog(context, state),
                           ),
@@ -280,7 +286,7 @@ class _SetupWizardState extends State<SetupWizard> {
 
   Widget _backButton() => OutlinedButton(
     // Not mid-add: step 1 could change the account being imported from.
-    onPressed: _adding.busy ? null : () => setState(() => _step--),
+    onPressed: _adding.running ? null : () => setState(() => _step--),
     child: const Text('Back'),
   );
 }
@@ -471,6 +477,25 @@ class _Adding extends LinkAdder {
   _Adding(super.state) {
     _pickedFor = login;
     state.accounts.addListener(_accountChanged);
+    finds.addListener(notifyListeners);
+  }
+
+  /// Quick finds, whose picks the main button adds with the rest.
+  QuickFinds get finds => state.quickFinds;
+
+  bool get running => busy || finds.busy;
+
+  (int, int) get runProgress => finds.busy ? finds.progress : progress;
+
+  bool _closed = false;
+
+  /// The add that runs in Quick finds was started here, not on its page.
+  bool _addingFinds = false;
+
+  @override
+  void stop() {
+    if (finds.busy) finds.stop();
+    super.stop();
   }
 
   final picked = <String>{};
@@ -508,7 +533,7 @@ class _Adding extends LinkAdder {
     ];
   }
 
-  /// "Add all stars, 2 lists, 1 link", or null with nothing waiting.
+  /// "Add all stars, 2 lists, 5 apps, 1 link", or null with nothing waiting.
   String? get waiting {
     final login = this.login;
     final lists = login == null ? 0 : picked.length;
@@ -516,6 +541,7 @@ class _Adding extends LinkAdder {
     final parts = [
       if (allStars && login != null) 'all stars',
       if (lists > 0) plural(lists, 'list'),
+      if (finds.count case final apps when apps > 0) plural(apps, 'app'),
       if (links > 0) plural(links, 'link'),
     ];
     return parts.isEmpty ? null : 'Add ${parts.join(', ')}';
@@ -525,7 +551,8 @@ class _Adding extends LinkAdder {
 
   /// Adds everything waiting.
   Future<void> run() async {
-    if (busy || waiting == null) return;
+    if (running || waiting == null) return;
+    stopping = false;
     final groups = _groups;
     final pasted = links;
     final had = {for (final p in state.projects) p.id.toLowerCase()};
@@ -533,6 +560,21 @@ class _Adding extends LinkAdder {
     summary = null;
     final report = await add(groups: groups);
     if (report != null) _show(report, groups, pasted, had);
+    if (stopping || _closed || finds.count == 0) return;
+    _addingFinds = true;
+    await finds.add();
+    _addingFinds = false;
+    if (_closed) return;
+    final said = [
+      ?summary,
+      ?finds.summary,
+      for (final MapEntry(key: link, value: why)
+          in finds.report?.failed.entries ?? const <MapEntry<String, String>>[])
+        '$link: $why',
+    ];
+    summary = said.isEmpty ? null : said.join('\n');
+    // Said here, so the Quick finds page need not say it again.
+    finds.dismiss();
   }
 
   /// Ticks a Stop kept back stay; the rest of a group's news goes in
@@ -582,7 +624,11 @@ class _Adding extends LinkAdder {
   @override
   void dispose() {
     // Closing the wizard ends an add; what is in stays in.
+    _closed = true;
     stopping = true;
+    finds.removeListener(notifyListeners);
+    finds.openId = null;
+    if (_addingFinds) finds.stop();
     state.accounts.removeListener(_accountChanged);
     super.dispose();
   }
@@ -670,16 +716,44 @@ class _ProjectsStepState extends State<_ProjectsStep> {
     ];
     final muted = t.caption;
     final phone = context.layout == UiLayout.phone;
+    final progress = a.running
+        ? Padding(
+            padding: const EdgeInsets.only(bottom: UiSpace.md),
+            child: ImportProgress(
+              done: a.runProgress.$1,
+              total: a.runProgress.$2,
+              onStop: a.stopping ? null : a.stop,
+            ),
+          )
+        : null;
+    // Left out until the lists are in: setup works without them.
+    final finds = a.finds.groups?.isEmpty ?? true
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Back closes an open group before it closes setup.
+              PopScope(
+                canPop: a.finds.open == null,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (!didPop) a.finds.show(null);
+                },
+                child: IgnorePointer(
+                  ignoring: a.running,
+                  // Enter would still press what has the focus.
+                  child: ExcludeFocus(
+                    excluding: a.running,
+                    child: FindsInSetup(a.finds),
+                  ),
+                ),
+              ),
+              const Divider(height: UiSpace.xl),
+            ],
+          );
     final top = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: UiSpace.md,
       children: [
-        if (a.busy)
-          ImportProgress(
-            done: a.progress.$1,
-            total: a.progress.$2,
-            onStop: a.stopping ? null : a.stop,
-          ),
         if (phone && login == null)
           Row(
             spacing: UiSpace.sm,
@@ -713,7 +787,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
               _stars == null ? 'All my stars' : 'All my stars ($_stars)',
             ),
             value: a.allStars,
-            onChanged: a.busy
+            onChanged: a.running
                 ? null
                 : (on) {
                     a.allStars = on ?? false;
@@ -734,7 +808,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
                 dense: true,
                 title: Text('${l.name} (${l.count})'),
                 value: a.picked.contains(l.slug),
-                onChanged: a.busy
+                onChanged: a.running
                     ? null
                     : (on) {
                         on ?? false
@@ -754,7 +828,7 @@ class _ProjectsStepState extends State<_ProjectsStep> {
             onAdd: a.run,
             child: TextField(
               controller: a.link,
-              enabled: !a.busy,
+              enabled: !a.running,
               minLines: 1,
               maxLines: 6,
               keyboardType: TextInputType.multiline,
@@ -788,15 +862,17 @@ class _ProjectsStepState extends State<_ProjectsStep> {
       // One scroll for the whole page, however many projects came in.
       return CustomScrollView(
         slivers: [
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(
-              UiSpace.lg,
-              UiSpace.lg,
-              UiSpace.lg,
-              UiSpace.sm,
+          const SliverToBoxAdapter(child: SizedBox(height: UiSpace.lg)),
+          for (final part in [
+            if (progress != null) SliverToBoxAdapter(child: progress),
+            if (finds != null) SliverToBoxAdapter(child: finds),
+            SliverToBoxAdapter(child: top),
+          ])
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: UiSpace.lg),
+              sliver: part,
             ),
-            sliver: SliverToBoxAdapter(child: top),
-          ),
+          const SliverToBoxAdapter(child: SizedBox(height: UiSpace.sm)),
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: UiSpace.lg),
             sliver: SliverList.builder(
@@ -811,6 +887,8 @@ class _ProjectsStepState extends State<_ProjectsStep> {
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: UiSpace.md,
       children: [
+        ?progress,
+        ?finds,
         top,
         if (projects.isNotEmpty)
           ConstrainedBox(

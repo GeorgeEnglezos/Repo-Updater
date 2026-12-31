@@ -1,0 +1,12 @@
+{
+  "name": "Music (Android)",
+  "about": "Stream and play music on your phone",
+  "platforms": ["android"],
+  "repos": [
+    { "repo": "team-spotube/spotube", "about": "Music streaming player", "platforms": ["windows", "linux", "macos", "android"], "stars": 51675, "description": "🎧 Open source music streaming app! Available for both desktop & mobile!" },
+    { "repo": "MetrolistGroup/Metrolist", "about": "YouTube Music player", "platforms": ["windows", "linux", "macos", "android"], "stars": 16981, "description": "Material Design YouTube Music client for Android, iOS and desktop" },
+    { "repo": "maxrave-dev/SimpMusic", "about": "YouTube Music player", "platforms": ["windows", "linux", "macos", "android"], "stars": 15397, "description": "A cross-platform music app using YouTube Music for backend" },
+    { "repo": "OxygenCobalt/Auxio", "about": "Plays the music on your phone", "platforms": ["android"], "stars": 4648, "description": "A simple, rational music player for android" },
+    { "repo": "https://gitlab.com/ultrasonic/ultrasonic", "name": "Ultrasonic", "about": "Music player for your own server", "platforms": ["android"], "stars": 144, "description": "Free and open-source music streaming Android client for Subsonic API compatible servers" }
+  ]
+}

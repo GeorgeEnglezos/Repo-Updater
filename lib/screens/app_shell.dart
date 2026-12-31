@@ -25,6 +25,7 @@ import '../widgets/selection_bar.dart';
 import 'add_dialog.dart';
 import 'library_screen.dart';
 import 'project_detail_screen.dart';
+import 'quick_finds_screen.dart';
 import 'settings_screen.dart';
 import 'setup_wizard.dart';
 import 'updates_screen.dart';
@@ -33,7 +34,11 @@ import 'updates_screen.dart';
 enum _Page {
   library('Library'),
   updates('Updates'),
-  settings('Settings');
+  settings('Settings'),
+
+  /// Only the sidebar lists it. Elsewhere Add and an empty library lead there,
+  /// and it has a way back.
+  finds('Quick finds');
 
   const _Page(this.label);
   final String label;
@@ -78,6 +83,10 @@ class _AppShellState extends State<AppShell> {
   String? _tappedTag;
   SettingsPage _settingsPage = SettingsPage.accounts;
   final _searchFocus = FocusNode(debugLabel: 'Library search');
+  final _findsFocus = FocusNode(debugLabel: 'Quick finds search');
+
+  /// Keeps its group, device and search when the window changes shape.
+  final _findsKey = GlobalKey();
 
   /// The panel's width during a drag, saved when the drag ends.
   double? _dragWidth;
@@ -155,6 +164,7 @@ class _AppShellState extends State<AppShell> {
     widget.state.removeListener(_leaveGoneFolder);
     widget.state.removeListener(_askOnceInTray);
     _searchFocus.dispose();
+    _findsFocus.dispose();
     super.dispose();
   }
 
@@ -344,9 +354,11 @@ class _AppShellState extends State<AppShell> {
     setState(() => _goTo(_page, null));
   }
 
-  /// Goes to the Library's search field. Select mode hides it, and stays: a
+  /// Goes to the search field of Quick finds when that is open, else to the
+  /// Library's. Select mode hides it, and stays: a
   /// shortcut must not drop the picks. An empty library has no field.
   void _find() {
+    if (_page == _Page.finds) return _findsFocus.requestFocus();
     if (_page != _Page.library) _go(_Page.library);
     if (_picked != null || widget.state.projects.isEmpty) return;
     // A page can't take the focus before the frame that shows it.
@@ -412,6 +424,7 @@ class _AppShellState extends State<AppShell> {
           onFolder: _openFolder,
           onOpen: _open,
           onUpdates: () => _go(_Page.updates),
+          onFinds: () => _go(_Page.finds),
           onConnect: () => _openNote((NoteAction.fixSettings, null, null)),
         ),
         UpdatesScreen(
@@ -429,6 +442,17 @@ class _AppShellState extends State<AppShell> {
           showVersion: layout < UiLayout.desktop,
           onPage: (p) => setState(() => _settingsPage = p),
         ),
+        // Built only while open: it reads its lists from the network then.
+        if (_page == _Page.finds)
+          QuickFindsScreen(
+            key: _findsKey,
+            state: state,
+            searchFocus: _findsFocus,
+            selectedId: selected,
+            onOpen: _open,
+            onLibrary: () => _openFolder(null),
+            onBack: layout < UiLayout.desktop ? () => _go(_Page.library) : null,
+          ),
       ],
     );
 
@@ -445,11 +469,14 @@ class _AppShellState extends State<AppShell> {
             listenable: state,
             builder: (context, _) {
               final body = PopScope(
-                canPop:
-                    _page != _Page.library ||
-                    (_folderId == null && _picked == null),
+                canPop: switch (_page) {
+                  _Page.library => _folderId == null && _picked == null,
+                  _Page.finds => false,
+                  _ => true,
+                },
                 onPopInvokedWithResult: (didPop, _) {
                   if (didPop) return;
+                  if (_page == _Page.finds) return _go(_Page.library);
                   _picked == null
                       ? _openFolder(null)
                       : setState(() => _picked = null);
@@ -497,6 +524,9 @@ class _AppShellState extends State<AppShell> {
                           ],
                           onClose: () => setState(() => _picked = null),
                         )
+                      // Quick finds has its own bar there.
+                      : _page == _Page.finds
+                      ? null
                       : NavigationBar(
                           selectedIndex: _page.index,
                           onDestinationSelected: (i) => _go(_Page.values[i]),
@@ -520,7 +550,9 @@ class _AppShellState extends State<AppShell> {
                           FocusTraversalGroup(
                             child: NavigationRail(
                               labelType: NavigationRailLabelType.all,
-                              selectedIndex: _page.index,
+                              selectedIndex: _page == _Page.finds
+                                  ? null
+                                  : _page.index,
                               onDestinationSelected: (i) =>
                                   _go(_Page.values[i]),
                               leading: Padding(
@@ -728,7 +760,7 @@ class _Sidebar extends StatelessWidget {
     key: ValueKey('nav-${page.label}'),
     label: page.label,
     icon: switch (page) {
-      _Page.library => null,
+      _Page.library || _Page.finds => null,
       _Page.updates => Icons.notifications_none,
       _Page.settings => Icons.settings_outlined,
     },
@@ -750,6 +782,7 @@ class _Sidebar extends StatelessWidget {
         ),
         const SizedBox(height: UiSpace.xl),
         _navItem(_Page.library),
+        _navItem(_Page.finds),
         const SizedBox(height: UiSpace.xl),
         Padding(
           padding: const EdgeInsets.fromLTRB(
