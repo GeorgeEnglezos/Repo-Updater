@@ -1,6 +1,6 @@
 # Codebase reference
 
-How the Repo Updater Flutter app is organized. App version 0.1.0, Dart SDK ^3.11.
+How the Repo Updater Flutter app is organized. App version 0.2.0, Dart SDK ^3.11.
 
 ## Project structure
 

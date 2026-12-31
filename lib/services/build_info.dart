@@ -5,7 +5,7 @@ import 'package:path/path.dart' as p;
 /// The release this copy was built from. CI sets VERSION from the release
 /// tag; other builds use the default, kept in step with `version:` in
 /// pubspec.yaml (a test checks it).
-const appVersion = String.fromEnvironment('VERSION', defaultValue: '0.1.0');
+const appVersion = String.fromEnvironment('VERSION', defaultValue: '0.2.0');
 
 /// Set by build.bat and build.sh with --dart-define=BUILD=...
 const _defined = String.fromEnvironment('BUILD');
