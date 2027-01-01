@@ -14,8 +14,11 @@ A desktop and Android app that keeps the programs you get from GitHub, GitLab, C
 
 <table>
   <tr>
-    <td width="80%"><img width="100%" alt="Adding a repository, turning on Auto-download and Auto-install, opening a project, pasting several links at once and showing the projects with updates" src="Docs/media/intro.gif" /></td>
-    <td width="20%"><img width="100%" alt="The same on an Android phone: adding a repository, downloading it automatically, opening a project and adding several links at once" src="Docs/media/phone-intro.gif" /></td>
+    <td width="50%"><img width="100%" alt="Adding a repository, turning on Auto-download and Auto-install, opening a project, pasting several links at once and showing the projects with updates" src="Docs/media/intro.gif" /></td>
+    <td width="50%"><img width="100%" alt="The same steps in the dark theme" src="Docs/media/intro-dark.gif" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img width="200" alt="The same on an Android phone: adding a repository, downloading it automatically, opening a project and adding several links at once" src="Docs/media/phone-intro.gif" /></td>
   </tr>
 </table>
 
