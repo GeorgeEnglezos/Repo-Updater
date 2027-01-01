@@ -49,7 +49,7 @@ void main() {
       fetchQuickFinds:
           list ?? () async => (groups: quickGroups, builtIn: builtIn),
     );
-    state.quickFinds.showOs('windows');
+    state.quickFinds.device = 'windows';
     return state;
   }
 
@@ -57,12 +57,17 @@ void main() {
     WidgetTester tester, {
     AppState? state,
     Size size = _desktop,
+    bool only = true,
   }) async {
     final s = await pumpApp(tester, size, state: state ?? make());
     if (size == _desktop) {
-      await tapNav(tester, 'Quick finds');
+      await tapNav(tester, 'Discover');
     } else {
-      await tester.tap(find.text('Browse Quick finds'));
+      await tester.tap(find.text('Discover apps'));
+      await settle(tester);
+    }
+    if (only) {
+      await tester.tap(find.text('Only list apps for Windows'));
       await settle(tester);
     }
     return s;
@@ -96,14 +101,14 @@ void main() {
     final state = await open(tester);
     final page = find.byType(QuickFindsScreen);
     expect(
-      find.descendant(of: page, matching: find.text('Quick finds')),
+      find.descendant(of: page, matching: find.text('Discover')),
       findsNothing,
       reason: 'the sidebar says it',
     );
     expect(
-      tester.getTopLeft(key('finds-os')).dx - tester.getTopRight(field()).dx,
+      tester.getTopLeft(key('finds-only')).dx - tester.getTopRight(field()).dx,
       lessThan(24),
-      reason: 'the search and the menu are together at the start',
+      reason: 'the search and the tick box are together at the start',
     );
     expect(find.text('Not checked for safety'), findsNothing);
     expect(find.textContaining('picked'), findsNothing);
@@ -234,7 +239,7 @@ void main() {
     // Leaving does not end it.
     await tapNav(tester, 'Library');
     expect(find.byType(QuickFindsScreen), findsNothing);
-    await tapNav(tester, 'Quick finds');
+    await tapNav(tester, 'Discover');
     await tester.tap(find.text('Stop'));
     await tester.pump();
     expect(find.text('Stopping...'), findsOneWidget);
@@ -393,10 +398,25 @@ void main() {
       expect(find.text('by acme · archived'), findsOneWidget);
       expect(find.text('by acme · files not checked'), findsOneWidget);
       expect(key('find-found:-acme/robot'), findsNothing);
-      await tester.ensureVisible(find.text('2 more have no Windows app. Show'));
-      await tap(tester, find.text('2 more have no Windows app. Show'));
-      expect(find.text('No Windows app found'), findsOneWidget);
+      expect(key('find-found:-acme/library'), findsNothing);
+      expect(find.text('3 results'), findsOneWidget);
+      await tester.ensureVisible(key('finds-only'));
+      await tap(tester, key('finds-only'));
+      expect(host.searches, ['a'], reason: 'the answer is already here');
+      expect(find.text('5 results'), findsOneWidget);
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -400),
+      );
+      await settle(tester);
       expect(find.text('No app found'), findsOneWidget);
+      expect(
+        tester.getTopLeft(key('find-found:-acme/library')).dy,
+        greaterThanOrEqualTo(
+          tester.getTopLeft(key('find-found:-acme/robot')).dy,
+        ),
+        reason: 'what has nothing to install comes last',
+      );
       await tester.ensureVisible(key('find-found:-acme/robot'));
       await tap(tester, key('find-found:-acme/robot'));
       expect(state.quickFinds.count, 1, reason: 'an older one may do');
@@ -434,7 +454,7 @@ void main() {
     expect(find.text('Connect GitHub'), findsNothing);
     expect(
       FocusManager.instance.primaryFocus!.debugLabel,
-      'Quick finds search',
+      'Discover search',
       reason: 'Enter leaves the field ready for other words',
     );
   });
@@ -516,10 +536,7 @@ void main() {
     expect(find.text('From GitLab'), findsOneWidget);
     expect(find.text('by group/sub'), findsOneWidget);
     expect(find.byTooltip('Open lab on GitLab'), findsOneWidget);
-    await tester.ensureVisible(find.text('1 more has no Windows app. Show'));
-    await tap(tester, find.text('1 more has no Windows app. Show'));
-    expect(find.text('labphone'), findsOneWidget);
-    expect(find.text('robot'), findsNothing, reason: 'GitHub keeps its own');
+    expect(find.text('labphone'), findsNothing);
     expect(find.text('Connect GitHub'), findsNothing);
     final again = find.text('Try Codeberg again');
     await tester.ensureVisible(again);
@@ -601,7 +618,7 @@ void main() {
     final title = tester.renderObject<RenderParagraph>(
       find.descendant(
         of: find.byType(QuickFindsScreen),
-        matching: find.text('Quick finds'),
+        matching: find.text('Discover'),
       ),
     );
     expect(title.size.height, lessThan(title.text.style!.fontSize! * 2));
@@ -614,23 +631,63 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await settle(tester);
     expect(find.byType(QuickFindsScreen), findsOneWidget);
-    expect(
-      FocusManager.instance.primaryFocus!.debugLabel,
-      'Quick finds search',
-    );
+    expect(FocusManager.instance.primaryFocus!.debugLabel, 'Discover search');
   });
 
-  testWidgets('the device menu changes what shows', (tester) async {
-    await open(tester);
-    await tap(tester, find.text('For Windows'));
-    await tap(tester, find.text('Android'));
+  for (final size in [_desktop, _phone]) {
+    testWidgets('every device shows until the box is ticked at $size', (
+      tester,
+    ) async {
+      final state = await open(tester, size: size, only: false);
+      expect(key('find-pc-tools-acme/alpha'), findsOneWidget);
+      expect(key('find-pc-tools-acme/penguin'), findsOneWidget);
+      await tester.ensureVisible(find.text('Phone apps'));
+      await tap(tester, find.text('Phone apps'));
+      expect(key('find-phone-acme/pocket'), findsOneWidget);
+
+      await tap(tester, find.text('Only list apps for Windows'));
+      expect(find.text('Phone apps'), findsNothing);
+      expect(key('find-pc-tools-acme/alpha'), findsOneWidget);
+      expect(key('find-pc-tools-acme/penguin'), findsNothing);
+      await tap(tester, find.byType(Checkbox));
+      expect(find.text('Phone apps'), findsOneWidget);
+
+      // Setup lists this device's.
+      if (size == _desktop) {
+        await tapNav(tester, 'Library');
+      } else {
+        await tap(tester, find.byTooltip('Back'));
+      }
+      expect(state.quickFinds.os, 'windows');
+    });
+  }
+
+  testWidgets("this device's groups come first", (tester) async {
+    final state = make()..quickFinds.device = 'android';
+    await open(tester, state: state, only: false);
+    final tabs = tester.widgetList<Tab>(find.byType(Tab)).map((t) => t.text);
+    expect(tabs, ['Phone apps', 'PC tools', 'Media']);
     expect(key('find-phone-acme/pocket'), findsOneWidget);
-    expect(key('find-pc-tools-acme/alpha'), findsNothing);
-    await tap(tester, find.text('For Android'));
-    await tap(tester, find.text('All devices'));
-    expect(key('find-pc-tools-acme/penguin'), findsOneWidget);
-    await tap(tester, find.text('Phone apps'));
-    expect(key('find-phone-acme/pocket'), findsOneWidget);
+    expect(find.text('Only list apps for Android'), findsOneWidget);
+  });
+
+  testWidgets('a host with nothing for this device says so', (tester) async {
+    await open(
+      tester,
+      state: make(
+        host: SearchHost({
+          'x': (
+            hits: [
+              hit('robot', files: ['a.apk']),
+            ],
+            error: null,
+          ),
+        }),
+      ),
+    );
+    await ask(tester, 'x');
+    expect(find.text('GitHub found no Windows app for "x".'), findsOneWidget);
+    expect(find.text('robot'), findsNothing);
   });
 
   testWidgets('a right click offers the project page', (tester) async {
@@ -662,7 +719,7 @@ void main() {
     );
     expect(find.textContaining('could not be loaded'), findsOneWidget);
     await tapNav(tester, 'Library');
-    await tapNav(tester, 'Quick finds');
+    await tapNav(tester, 'Discover');
     expect(find.textContaining('could not be loaded'), findsNothing);
   });
 
@@ -816,7 +873,7 @@ void main() {
         final why = '$size at $text with $picks picks';
         expect(tester.takeException(), isNull, reason: why);
         expect(
-          tester.getSize(find.text('Quick finds').last).width,
+          tester.getSize(find.text('Discover').last).width,
           greaterThan(60),
           reason: why,
         );
@@ -863,17 +920,11 @@ void main() {
     await tap(tester, field());
     tester.view.physicalSize = const Size(390, 420);
     await settle(tester);
-    expect(
-      FocusManager.instance.primaryFocus!.debugLabel,
-      'Quick finds search',
-    );
+    expect(FocusManager.instance.primaryFocus!.debugLabel, 'Discover search');
     await tester.enterText(field(), 'music');
     await settle(tester);
     expect(key('find-media-acme/player'), findsOneWidget);
-    expect(
-      FocusManager.instance.primaryFocus!.debugLabel,
-      'Quick finds search',
-    );
+    expect(FocusManager.instance.primaryFocus!.debugLabel, 'Discover search');
   });
 
   testWidgets('tabs on a short page keep the focus and the place', (
@@ -933,7 +984,7 @@ void main() {
     expect(find.byType(QuickFindsScreen), findsNothing);
     expect(find.byType(NavigationBar), findsOneWidget);
 
-    await tap(tester, find.text('Browse Quick finds'));
+    await tap(tester, find.text('Discover apps'));
     await tester.binding.handlePopRoute();
     await settle(tester);
     expect(find.byType(QuickFindsScreen), findsNothing);

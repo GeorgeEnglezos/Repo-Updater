@@ -19,7 +19,7 @@ const addRoute = 'add';
 /// checked against its host before it is added; the dialog then says what
 /// happened to every line. A phone's width gets a bottom sheet that rides
 /// above the keyboard instead. [links] start in the field, for ones another
-/// app shared. [onFinds] opens Quick finds; without it that isn't offered.
+/// app shared. [onFinds] opens Discover; without it that isn't offered.
 Future<void> showAddDialog(
   BuildContext context,
   AppState state, {
@@ -261,7 +261,7 @@ class _AddDialogState extends State<_AddDialog> {
   }
 }
 
-/// The way to Quick finds, for someone with no link at hand.
+/// The way to Discover, for someone with no link at hand.
 class _FindsOffer extends StatelessWidget {
   const _FindsOffer({required this.onBrowse});
 
@@ -281,7 +281,7 @@ class _FindsOffer extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Quick finds',
+                  'Discover',
                   style: t.label.copyWith(fontWeight: FontWeight.w600),
                 ),
                 Text('Popular apps in groups', style: t.caption),

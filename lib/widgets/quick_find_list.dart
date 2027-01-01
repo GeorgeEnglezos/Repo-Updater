@@ -84,7 +84,7 @@ class LogoStack extends StatelessWidget {
   LogoStack(Iterable<QuickFind> finds, {super.key, this.on})
     : logos = [for (final f in finds) FindLogo(f, size: _size)];
 
-  /// A few well-known ones, for the ways into Quick finds.
+  /// A few well-known ones, for the ways into Discover.
   LogoStack.samples(int count, {super.key, this.on})
     : logos = [
         for (final owner
@@ -145,7 +145,7 @@ class LogoStack extends StatelessWidget {
 }
 
 /// One app to pick by pressing anywhere on it. One the library has says so and
-/// can't be picked. One with nothing for the chosen device is faded, but only
+/// can't be picked. One with nothing to install is faded, but only
 /// its newest files were looked at, so it can be.
 class FindTile extends StatefulWidget {
   FindTile(this.finds, this.group, this.find, {this.card = false})
@@ -253,7 +253,7 @@ class _FindTileState extends State<FindTile> {
                             ? 'No description'
                             : find.ref.owner,
                       ),
-                      if (find.found) _FoundFacts(find, os: finds.os),
+                      if (find.found) _FoundFacts(find),
                     ],
                   ),
                 ),
@@ -336,21 +336,18 @@ class _About extends StatelessWidget {
   }
 }
 
-/// Whose app a search found, or that it has nothing for [os].
+/// Whose app a search found, or that it has none.
 class _FoundFacts extends StatelessWidget {
-  const _FoundFacts(this.find, {required this.os});
+  const _FoundFacts(this.find);
 
   final QuickFind find;
-  final String? os;
 
   @override
   Widget build(BuildContext context) => Text(
-    find.fits(os)
+    find.fits(null)
         ? 'by ${find.ref.owner}${find.archived ? ' · archived' : ''}'
               '${find.checked ? '' : ' · files not checked'}'
-        : find.platforms.isEmpty
-        ? 'No app found'
-        : 'No ${osLabels[os]} app found',
+        : 'No app found',
     maxLines: 1,
     overflow: TextOverflow.ellipsis,
     style: context.ui.caption,
@@ -492,7 +489,7 @@ class SelectAllButton extends StatelessWidget {
   }
 }
 
-/// Quick finds inside setup: a line for each group, which opens its apps in
+/// Discover inside setup: a line for each group, which opens its apps in
 /// the same place.
 class FindsInSetup extends StatelessWidget {
   const FindsInSetup(this.finds, {super.key});
@@ -526,7 +523,7 @@ class FindsInSetup extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('Quick finds', style: t.label),
+        Text('Discover', style: t.label),
         Text('Picked by hand, not checked for safety', style: t.caption),
         const SizedBox(height: UiSpace.xs),
         for (final g in finds.groups ?? const <QuickGroup>[])

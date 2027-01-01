@@ -66,7 +66,7 @@ class LibraryScreen extends StatefulWidget {
   /// Shows the Updates page, from the phone's "not checked" chip.
   final VoidCallback onUpdates;
 
-  /// Shows Quick finds, from Add and from an empty library.
+  /// Shows Discover, from Add and from an empty library.
   final VoidCallback onFinds;
 
   /// Opens Settings > Accounts, from the phone's rate limit card.
@@ -360,7 +360,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               children: [
                 FilledButton(
                   onPressed: widget.onFinds,
-                  child: const Text('Browse Quick finds'),
+                  child: const Text('Discover apps'),
                 ),
                 OutlinedButton(
                   onPressed: add,

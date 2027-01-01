@@ -132,10 +132,10 @@ class AppState extends ChangeNotifier {
       ..addListener(notifyListeners);
   }
 
-  /// Reads the Quick finds lists. Null in tests that do without.
+  /// Reads the Discover lists. Null in tests that do without.
   final Future<QuickList> Function()? fetchQuickFinds;
 
-  /// Quick finds, for its own screen and for setup.
+  /// Discover, for its own screen and for setup.
   late final quickFinds = QuickFinds(this, fetchQuickFinds);
 
   /// Hands over the text another app shared to this one, once. Null where

@@ -480,7 +480,7 @@ class _Adding extends LinkAdder {
     finds.addListener(notifyListeners);
   }
 
-  /// Quick finds, whose picks the main button adds with the rest.
+  /// Discover, whose picks the main button adds with the rest.
   QuickFinds get finds => state.quickFinds;
 
   bool get running => busy || finds.busy;
@@ -489,7 +489,7 @@ class _Adding extends LinkAdder {
 
   bool _closed = false;
 
-  /// The add that runs in Quick finds was started here, not on its page.
+  /// The add that runs in Discover was started here, not on its page.
   bool _addingFinds = false;
 
   @override
@@ -573,7 +573,7 @@ class _Adding extends LinkAdder {
         '$link: $why',
     ];
     summary = said.isEmpty ? null : said.join('\n');
-    // Said here, so the Quick finds page need not say it again.
+    // Said here, so the Discover page need not say it again.
     finds.dismiss();
   }
 

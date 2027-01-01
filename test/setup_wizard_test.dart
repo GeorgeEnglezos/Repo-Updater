@@ -464,7 +464,7 @@ void main() {
     fetchQuickFinds: () async => (groups: quickGroups, builtIn: false),
   )..quickFinds.showOs('windows');
 
-  testWidgets('Quick finds picks go in with the main button', (tester) async {
+  testWidgets('Discover picks go in with the main button', (tester) async {
     final state = withFinds();
     await open(tester, state);
     await next(tester);
@@ -519,7 +519,7 @@ void main() {
   }
 
   for (final own in [true, false]) {
-    testWidgets('closing setup, own Quick finds add: $own', (tester) async {
+    testWidgets('closing setup, own Discover add: $own', (tester) async {
       final gate = Completer<void>();
       final info = repoInfo([rel('v1.0.0', const Duration(days: 9))]);
       final state = withFinds(

@@ -13,7 +13,6 @@ import '../services/quick_finds.dart';
 import '../services/repo_ref.dart';
 import '../theme/ui_tokens.dart';
 import '../widgets/accounts.dart' show showConnectDialog;
-import '../widgets/menu_button.dart';
 import '../widgets/platforms.dart';
 import '../widgets/quick_find_list.dart';
 import '../widgets/search_field.dart';
@@ -77,14 +76,12 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
   /// No host has given results yet.
   bool _awaiting = false;
 
-  /// The hosts whose found apps with nothing for the chosen device show too.
-  final _all = <Host>{};
-
   QuickFinds get _finds => widget.state.quickFinds;
 
   @override
   void initState() {
     super.initState();
+    _finds.os = null;
     _finds.addListener(_firstAnswer);
     // Its first news would come while this is being built.
     WidgetsBinding.instance.addPostFrameCallback((_) => _finds.load());
@@ -107,7 +104,6 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
     final fresh = words != _finds.asked;
     final answer = _finds.search(words);
     if (fresh) {
-      _all.clear();
       _revealedAt = 0;
       _awaiting = true;
       _reveal();
@@ -172,9 +168,13 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
     final searching = _search.text.trim().isNotEmpty;
     // An app's fill reaches past its logo, which lines up with the title.
     final inset = results ? 0.0 : UiSpace.sm;
+    // This device's groups come first.
     final groups = [
-      for (final g in _finds.groups ?? const <QuickGroup>[])
-        if (_finds.shown(g).isNotEmpty) g,
+      for (final here in [true, false])
+        for (final g in _finds.groups ?? const <QuickGroup>[])
+          if (g.platforms.contains(_finds.device) == here &&
+              _finds.shown(g).isNotEmpty)
+            g,
     ];
     final open = results || searching
         ? null
@@ -194,8 +194,6 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
               _header(
                 context,
                 stacked: phone || box.maxWidth < UiBreak.cards * scale,
-                // Large text on a phone leaves the title no room beside the menu.
-                tight: box.maxWidth < 300 * scale,
                 results: results,
               ),
               if (short && !results && _finds.overLimit) _limitNote(),
@@ -278,7 +276,7 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
         key: _tabsKey,
         bucket: _tabsBucket,
         child: DefaultTabController(
-          // Another device has other groups.
+          // The tick box changes which groups there are.
           key: ValueKey(groups.map((g) => g.id).join(' ')),
           length: groups.length,
           initialIndex: groups.indexOf(open),
@@ -297,7 +295,6 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
   Widget _header(
     BuildContext context, {
     required bool stacked,
-    required bool tight,
     required bool results,
   }) {
     final t = context.ui;
@@ -317,7 +314,7 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
     final title = FittedBox(
       fit: BoxFit.scaleDown,
       alignment: AlignmentDirectional.centerStart,
-      child: Text('Quick finds', style: t.headline),
+      child: Text('Discover', style: t.headline),
     );
     // Together at the start, where the eye is.
     final inRow = [
@@ -328,7 +325,7 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
             child: search,
           ),
         ),
-      if (!tight) _OsMenu(_finds),
+      if (!stacked) _OnlyDevice(_finds),
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -354,12 +351,12 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
             ),
           ),
         if (!results) ...[
-          if (tight)
+          if (under) search,
+          if (stacked)
             Align(
               alignment: AlignmentDirectional.centerStart,
-              child: _OsMenu(_finds),
+              child: _OnlyDevice(_finds),
             ),
-          if (under) search,
           if (_finds.builtIn)
             Text('The newest list could not be loaded.', style: t.caption),
         ],
@@ -514,14 +511,14 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
     final gitHub = host == Host.github;
     final searching = finds.searching(host);
     final error = finds.errorOn(host);
-    final all = _all.contains(host);
     final hits = finds.hitsOn(host).where((f) => !ours.contains(f.ref));
-    final fit = hits.where((f) => f.fits(finds.os)).toList();
-    final rest = hits.where((f) => !f.fits(finds.os)).toList();
-    final os = osLabels[finds.os];
-    final more = fit.isEmpty ? '' : ' more';
-    final none = os == null ? 'nothing to install' : 'no $os app';
-    final shown = error == null && hits.isNotEmpty;
+    final os = finds.os;
+    // What has nothing to install comes last.
+    final listed = [
+      ...hits.where((f) => f.fits(os)),
+      if (os == null) ...hits.where((f) => !f.fits(os)),
+    ];
+    final shown = error == null && listed.isNotEmpty;
     final said = searching
         ? 'Searching...'
         : gitHub && error != null
@@ -534,7 +531,9 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
         ? '$name found nothing for "$query".'
         : hits.isEmpty
         ? '$name found only what is in our picks.'
-        : plural(hits.length, 'result');
+        : listed.isEmpty
+        ? '$name found no ${osLabels[os]} app for "$query".'
+        : plural(listed.length, 'result');
     return [
       SliverToBoxAdapter(
         child: Padding(
@@ -592,26 +591,8 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
       SliverList.list(
         children: [
           ...findTiles(finds, [
-            for (final f in [...fit, if (all) ...rest]) (finds.groupOf(f), f),
+            for (final f in listed) (finds.groupOf(f), f),
           ], columns: columns),
-          if (rest.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(UiSpace.sm, UiSpace.sm, 0, 0),
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: TextButton(
-                  style: t.linkButton,
-                  onPressed: () =>
-                      setState(() => all ? _all.remove(host) : _all.add(host)),
-                  child: Text(
-                    all
-                        ? 'Hide the ${rest.length} with $none'
-                        : '${rest.length}$more ${rest.length == 1 ? 'has' : 'have'} '
-                              '$none. Show',
-                  ),
-                ),
-              ),
-            ),
         ],
       ),
     ];
@@ -817,42 +798,34 @@ class _QuickFindsScreenState extends State<QuickFindsScreen> {
   }
 }
 
-/// Chooses the device to list apps for.
-class _OsMenu extends StatelessWidget {
-  const _OsMenu(this.finds);
+/// Keeps what has nothing for this device out of the lists and the search.
+class _OnlyDevice extends StatelessWidget {
+  const _OnlyDevice(this.finds);
 
   final QuickFinds finds;
 
   @override
   Widget build(BuildContext context) {
-    String label(String? os) => os == null ? 'All devices' : osLabels[os] ?? os;
-    return MenuAnchor(
-      menuChildren: [
-        const MenuFocus(),
-        for (final os in [...quickFindPlatforms, null])
-          MenuItemButton(
-            leadingIcon: Icon(
-              os == finds.os
-                  ? Icons.radio_button_checked
-                  : Icons.radio_button_unchecked,
-              size: UiSize.icon,
-            ),
-            onPressed: () => finds.showOs(os),
-            child: Semantics(selected: os == finds.os, child: Text(label(os))),
-          ),
-      ],
-      builder: (context, menu, _) => SizedBox(
-        height: controlHeight(context),
-        child: OutlinedButton(
-          key: const ValueKey('finds-os'),
-          style: OutlinedButton.styleFrom(shape: const StadiumBorder()),
-          onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+    final on = finds.os != null;
+    void set(bool on) => finds.showOs(on ? finds.device : null);
+    return MergeSemantics(
+      child: InkWell(
+        key: const ValueKey('finds-only'),
+        canRequestFocus: false,
+        borderRadius: BorderRadius.circular(UiRadius.control),
+        onTap: () => set(!on),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: controlHeight(context)),
           child: Row(
             mainAxisSize: MainAxisSize.min,
-            spacing: UiSpace.xs,
             children: [
-              Text(finds.os == null ? label(null) : 'For ${label(finds.os)}'),
-              const Icon(Icons.expand_more, size: UiSize.icon),
+              Checkbox(value: on, onChanged: (v) => set(v!)),
+              Flexible(
+                child: Padding(
+                  padding: const EdgeInsets.only(right: UiSpace.sm),
+                  child: Text('Only list apps for ${osLabels[finds.device]}'),
+                ),
+              ),
             ],
           ),
         ),

@@ -298,7 +298,7 @@ Future<QuickList> loadQuickFinds(
 /// How one picked repository came out of an add.
 enum FindOutcome { added, later, failed }
 
-/// Quick finds' groups, what is picked in them, and adding that. [AppState]
+/// Discover's groups, what is picked in them, and adding that. [AppState]
 /// owns it, so picks and a running add survive leaving the screen, and setup
 /// shares them.
 class QuickFinds extends ChangeNotifier {
@@ -373,8 +373,12 @@ class QuickFinds extends ChangeNotifier {
   /// Group id and repository, in no order.
   final _picks = <(String, RepoRef)>{};
 
-  /// The OS whose apps are listed, or null for every one.
-  String? os = currentTarget().os;
+  /// The OS of this device.
+  String device = currentTarget().os;
+
+  /// The OS whose apps are listed, or null for every one. Setup lists this
+  /// device's. Discover starts with all.
+  late String? os = device;
 
   bool busy = false;
   bool stopping = false;
@@ -422,9 +426,9 @@ class QuickFinds extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Quick finds was left: it, and setup, open for this device again.
+  /// Discover was left: setup opens for this device.
   void leave() {
-    os = currentTarget().os;
+    os = device;
     openId = null;
     _forgetSearch();
   }

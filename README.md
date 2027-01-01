@@ -24,7 +24,7 @@ A desktop and Android app that keeps the programs you get from GitHub, GitLab, C
 Repo Updater groups, downloads, installs and updates all the git projects you want to follow:
 
 - **Add projects** by link, paste many links at once, or import a user's repositories, your starred repositories, a GitHub star list or a GitLab group.
-- **Quick finds**: pick from groups of popular apps, and they are added and sorted into folders for you. Press Enter in its search to look through GitHub, GitLab and Codeberg too.
+- **Discover**: pick from groups of popular apps, and they are added and sorted into folders for you. Press Enter in its search to look through GitHub, GitLab and Codeberg too.
 - **Check for updates** on launch, on a schedule or by hand.
 - Set a wait time, so a release counts only after it has been out for a while. A release that gets pulled within that time never reaches you.
 - The app **picks the right file for your OS and CPU** from each release. When several fit equally it asks, and remembers the one you choose.
@@ -81,6 +81,17 @@ A short setup walks you through connecting GitHub and adding projects.
   </tr>
 </table>
 
+### Discover
+
+Pick from groups of popular apps and press **Add**. Each group becomes a folder in your library. Type in the search and press Enter to look through GitHub, GitLab and Codeberg too. Apps for every system show. Tick the box by the search to list only those for your device.
+
+<table>
+  <tr>
+    <td width="80%"><img width="100%" alt="Picking apps from groups in Discover, searching GitHub and GitLab for a markdown editor, and adding three apps to the library" src="Docs/media/discover.gif" /></td>
+    <td width="20%"><img width="100%" alt="Discover on an Android phone: looking through the groups, listing only Android apps, searching for an ebook reader and adding three apps to the library" src="Docs/media/phone-discover.gif" /></td>
+  </tr>
+</table>
+
 ### Share from GitHub (Android)
 
 Open a repository in your phone's browser, press **Share** and pick **Repo Updater**. Its link is filled in for you: choose a folder and press **Add**.
@@ -122,7 +133,7 @@ Accounts, checking, wait time, downloads, automatic installs, notifications and 
 <table>
   <tr>
     <td width="80%"><img width="100%" alt="Going through every settings page, turning automatic installs off and on, and switching to the dark theme" src="Docs/media/settings.gif" /></td>
-    <td width="20%"><img width="100%" alt="Settings on an Android phone: accounts, checks and downloads, and the dark theme" src="Docs/media/phone-settings.gif" /></td>
+    <td width="20%"><img width="100%" alt="Settings on an Android phone: accounts, checks and downloads, notifications and the dark theme" src="Docs/media/phone-settings.gif" /></td>
   </tr>
 </table>
 
@@ -182,7 +193,7 @@ Report bugs in [Issues](../../issues) with steps to reproduce. Feature ideas and
 ## Credits
 
 - [Fira Sans and Fira Code](https://github.com/mozilla/Fira) fonts, under the SIL Open Font License
-- The logos in Quick finds belong to their projects. A project being listed doesn't mean it endorses Repo Updater, or that its files were checked.
+- The logos in Discover belong to their projects. A project being listed doesn't mean it endorses Repo Updater, or that its files were checked.
 
 ## License
 

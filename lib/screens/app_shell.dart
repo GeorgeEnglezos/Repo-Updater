@@ -38,7 +38,7 @@ enum _Page {
 
   /// Only the sidebar lists it. Elsewhere Add and an empty library lead there,
   /// and it has a way back.
-  finds('Quick finds');
+  finds('Discover');
 
   const _Page(this.label);
   final String label;
@@ -83,7 +83,7 @@ class _AppShellState extends State<AppShell> {
   String? _tappedTag;
   SettingsPage _settingsPage = SettingsPage.accounts;
   final _searchFocus = FocusNode(debugLabel: 'Library search');
-  final _findsFocus = FocusNode(debugLabel: 'Quick finds search');
+  final _findsFocus = FocusNode(debugLabel: 'Discover search');
 
   /// Keeps its group, device and search when the window changes shape.
   final _findsKey = GlobalKey();
@@ -354,7 +354,7 @@ class _AppShellState extends State<AppShell> {
     setState(() => _goTo(_page, null));
   }
 
-  /// Goes to the search field of Quick finds when that is open, else to the
+  /// Goes to the search field of Discover when that is open, else to the
   /// Library's. Select mode hides it, and stays: a
   /// shortcut must not drop the picks. An empty library has no field.
   void _find() {
@@ -524,7 +524,7 @@ class _AppShellState extends State<AppShell> {
                           ],
                           onClose: () => setState(() => _picked = null),
                         )
-                      // Quick finds has its own bar there.
+                      // Discover has its own bar there.
                       : _page == _Page.finds
                       ? null
                       : NavigationBar(
